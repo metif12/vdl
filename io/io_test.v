@@ -278,3 +278,55 @@ fn test_parquet_reads_all_pages_of_multipage_chunk() {
 		assert scol.get_string(r)! == 'v${r % 7}'
 	}
 }
+
+// v2_expected_df is the typed table behind the golden_v2_* fixtures; see
+// testdata/gen_golden.py.
+fn v2_expected_df() !frame.DataFrame {
+	return frame.new([
+		series.new_i64_nullable('i', [i64(1), -2, 0, 4000000000, 5, 0, 7, 8], [true, true, false,
+			true, true, false, true, true])!,
+		series.new_f64_nullable('f', [1.5, -0.25, 0.0, 3.0, 5.5, 0.0, 7.25, 8.0], [true, true,
+			false, true, true, false, true, true])!,
+		series.new_string_nullable('s', ['alpha', '', 'gamma', '', 'e', '', 'g', 'h'], [true, false,
+			true, true, true, false, true, true])!,
+		series.new_bool_nullable('b', [true, false, false, true, false, false, true, false], [true,
+			true, false, true, true, false, true, true])!,
+	])
+}
+
+fn test_parquet_reads_v2_pages_across_codecs() {
+	// Data Page V2 with snappy+dictionary, gzip+plain and lz4_raw+plain.
+	// The bool column is RLE-encoded by PyArrow in V2 pages.
+	for raw in [$embed_file('testdata/golden_v2_snappy.parquet'),
+		$embed_file('testdata/golden_v2_gzip.parquet'),
+		$embed_file('testdata/golden_v2_lz4_raw.parquet')] {
+		df := from_parquet(raw.to_bytes())!
+		assert_dfs_equal(v2_expected_df()!, df)!
+	}
+}
+
+fn test_parquet_reads_v2_pages_repeated_in_chunk() {
+	// 400 rows at data_page_size=96 means each column chunk holds many
+	// Data Page V2 pages, so every page's values must be concatenated.
+	raw := $embed_file('testdata/golden_v2_plain_multipage.parquet')
+	df := from_parquet(raw.to_bytes())!
+	assert df.height() == 400
+	icol := df.column('i')!
+	scol := df.column('s')!
+	for r in 0 .. 400 {
+		assert icol.get_i64(r)! == i64(r)
+		assert scol.get_string(r)! == 'v${r % 5}'
+	}
+}
+
+fn test_parquet_reads_v2_all_null_page() {
+	// The values section of an all-null V2 page is empty, yet PyArrow still
+	// writes a compressed (zstd) empty frame for it; it must not be decoded.
+	raw := $embed_file('testdata/golden_v2_all_null.parquet')
+	df := from_parquet(raw.to_bytes())!
+	assert df.height() == 8
+	n := df.column('n')!
+	for r in 0 .. 8 {
+		assert n.is_null(r)
+	}
+}

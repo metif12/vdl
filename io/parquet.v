@@ -1,5 +1,6 @@
 module io
 
+import compress.gzip
 import compress.snappy
 import compress.zstd
 import encoding.binary
@@ -12,7 +13,9 @@ const parquet_magic = 'PAR1'.bytes()
 // Parquet CompressionCodec identifiers (parquet.thrift).
 const pq_codec_uncompressed = i32(0)
 const pq_codec_snappy = i32(1)
+const pq_codec_gzip = i32(2)
 const pq_codec_zstd = i32(6)
+const pq_codec_lz4_raw = i32(7)
 
 // Parquet Physical Type identifiers (parquet.thrift).
 const pq_type_boolean = i32(0)
@@ -35,6 +38,7 @@ const pq_enc_rle_dictionary = i32(8)
 // Parquet PageType identifiers.
 const pq_page_data = i32(0)
 const pq_page_dictionary = i32(2)
+const pq_page_data_v2 = i32(3)
 
 // ParquetCompression selects the column-page compression codec for Parquet writes.
 pub enum ParquetCompression {
@@ -88,6 +92,12 @@ struct PqPageHeader {
 	encoding               i32
 	def_level_encoding     i32
 	rep_level_encoding     i32
+	// Data Page V2 fields: level sections are stored separately and are
+	// never compressed; `is_compressed` applies to the values only.
+	is_v2               bool
+	def_levels_byte_len i32
+	rep_levels_byte_len i32
+	is_compressed       bool = true
 }
 
 // to_parquet serializes `df` into the documented `vdl` Parquet subset:
@@ -315,14 +325,91 @@ fn decompress_pq_page(compressed []u8, uncompressed_size int, codec i32) ![]u8 {
 	if uncompressed_size < 0 {
 		return error('io.from_parquet: negative uncompressed_page_size ${uncompressed_size}')
 	}
+	// Empty pages (legal, e.g. empty Data Page V2 payloads) have nothing for
+	// a codec to decode; feeding zero bytes to snappy/gzip would error.
+	if compressed.len == 0 && uncompressed_size == 0 {
+		return []u8{}
+	}
 	out := match codec {
 		pq_codec_uncompressed { compressed }
 		pq_codec_snappy { snappy.decompress(compressed)! }
+		pq_codec_gzip { gzip.decompress(compressed)! }
+		pq_codec_lz4_raw { lz4_raw_decompress(compressed, uncompressed_size)! }
 		pq_codec_zstd { zstd.decompress(compressed)! }
 		else { return error('io.from_parquet: unsupported Parquet codec id=${codec}') }
 	}
 	if out.len != uncompressed_size {
 		return error('io.from_parquet: decompressed page size ${out.len} != declared ${uncompressed_size}')
+	}
+	return out
+}
+
+// lz4_raw_decompress decodes one LZ4 block (the raw block format behind
+// Parquet's LZ4_RAW codec). `expected` is the header's uncompressed size and
+// bounds every literal and match copy.
+fn lz4_raw_decompress(src []u8, expected int) ![]u8 {
+	mut out := []u8{cap: expected}
+	mut pos := 0
+	for pos < src.len {
+		token := src[pos]
+		pos++
+		mut lit_len := int(token >> 4)
+		if lit_len == 15 {
+			mut more := true
+			for more {
+				if pos >= src.len {
+					return error('io.from_parquet: truncated LZ4 literal length')
+				}
+				b := src[pos]
+				pos++
+				lit_len += int(b)
+				more = b == 255
+			}
+		}
+		if pos + lit_len > src.len {
+			return error('io.from_parquet: truncated LZ4 literals')
+		}
+		if out.len + lit_len > expected {
+			return error('io.from_parquet: LZ4 literals exceed declared page size')
+		}
+		out << src[pos..pos + lit_len]
+		pos += lit_len
+		if pos == src.len {
+			// The last sequence carries literals only.
+			break
+		}
+		if pos + 2 > src.len {
+			return error('io.from_parquet: truncated LZ4 match offset')
+		}
+		offset := int(src[pos]) | (int(src[pos + 1]) << 8)
+		pos += 2
+		if offset == 0 || offset > out.len {
+			return error('io.from_parquet: invalid LZ4 match offset ${offset}')
+		}
+		mut match_len := int(token & 0x0f) + 4
+		if (token & 0x0f) == 15 {
+			mut more := true
+			for more {
+				if pos >= src.len {
+					return error('io.from_parquet: truncated LZ4 match length')
+				}
+				b := src[pos]
+				pos++
+				match_len += int(b)
+				more = b == 255
+			}
+		}
+		if out.len + match_len > expected {
+			return error('io.from_parquet: LZ4 match exceeds declared page size')
+		}
+		start := out.len - offset
+		for i in 0 .. match_len {
+			// Overlapping matches read bytes appended earlier in this loop.
+			out << out[start + i]
+		}
+	}
+	if out.len != expected {
+		return error('io.from_parquet: LZ4 decompressed ${out.len} bytes, header declares ${expected}')
 	}
 	return out
 }
@@ -1000,6 +1087,10 @@ fn read_pq_page_header(data []u8, start_pos int) !(PqPageHeader, int) {
 	mut enc := i32(0)
 	mut def_enc := pq_enc_rle
 	mut rep_enc := pq_enc_rle
+	mut is_v2 := false
+	mut def_len := i32(0)
+	mut rep_len := i32(0)
+	mut is_compressed := true
 
 	for {
 		fid, ft := r.read_field_begin()!
@@ -1048,6 +1139,25 @@ fn read_pq_page_header(data []u8, start_pos int) !(PqPageHeader, int) {
 				}
 				r.read_struct_end()
 			}
+			8 {
+				is_v2 = true
+				r.read_struct_begin()
+				for {
+					dfid, dft := r.read_field_begin()!
+					if dft == tc_stop {
+						break
+					}
+					match dfid {
+						1 { num_vals = r.read_zigzag_i32()! }
+						4 { enc = r.read_zigzag_i32()! }
+						5 { def_len = r.read_zigzag_i32()! }
+						6 { rep_len = r.read_zigzag_i32()! }
+						7 { is_compressed = dft == tc_bool_true }
+						else { r.skip(dft)! }
+					}
+				}
+				r.read_struct_end()
+			}
 			else {
 				r.skip(ft)!
 			}
@@ -1062,6 +1172,10 @@ fn read_pq_page_header(data []u8, start_pos int) !(PqPageHeader, int) {
 		encoding:               enc
 		def_level_encoding:     def_enc
 		rep_level_encoding:     rep_enc
+		is_v2:                  is_v2 || page_type == pq_page_data_v2
+		def_levels_byte_len:    def_len
+		rep_levels_byte_len:    rep_len
+		is_compressed:          is_compressed
 	}
 	return hdr, r.pos
 }
@@ -1085,14 +1199,16 @@ fn decode_pq_column_chunk(data []u8, footer_start int, ls PqSchemaElem, dtype se
 		if dlen < 0 || dpayload_start + dlen > footer_start {
 			return error('io.from_parquet: compressed dictionary page exceeds bounds')
 		}
-		dict_raw := decompress_pq_page(data[dpayload_start..dpayload_start + dlen], int(dhdr.uncompressed_page_size),
-			meta.codec)!
 		dcnt := int(dhdr.num_values)
-		match dtype {
-			.f64 { dict_f64 = decode_plain_f64_phys(dict_raw, dcnt, ls.pq_type)! }
-			.i64 { dict_i64 = decode_plain_i64_phys(dict_raw, dcnt, ls.pq_type)! }
-			.string { dict_str = decode_plain_strings(dict_raw, dcnt)! }
-			.bool { return error('io.from_parquet: dictionary page not supported for bool') }
+		if dcnt > 0 {
+			dict_raw := decompress_pq_page(data[dpayload_start..dpayload_start + dlen], int(dhdr.uncompressed_page_size),
+				meta.codec)!
+			match dtype {
+				.f64 { dict_f64 = decode_plain_f64_phys(dict_raw, dcnt, ls.pq_type)! }
+				.i64 { dict_i64 = decode_plain_i64_phys(dict_raw, dcnt, ls.pq_type)! }
+				.string { dict_str = decode_plain_strings(dict_raw, dcnt)! }
+				.bool { return error('io.from_parquet: dictionary page not supported for bool') }
+			}
 		}
 	}
 
@@ -1192,50 +1308,104 @@ fn decode_pq_data_page(data []u8, footer_start int, poff int, ls PqSchemaElem, d
 		return error('io.from_parquet: data_page_offset ${poff} out of bounds')
 	}
 	phdr, payload_start := read_pq_page_header(data, poff)!
-	if phdr.page_type != pq_page_data {
+	if phdr.page_type != pq_page_data && phdr.page_type != pq_page_data_v2 {
 		return error('io.from_parquet: expected DATA_PAGE at offset ${poff}')
 	}
 	plen := int(phdr.compressed_page_size)
 	if plen < 0 || payload_start + plen > footer_start {
 		return error('io.from_parquet: compressed data page exceeds bounds')
 	}
-	page_raw := decompress_pq_page(data[payload_start..payload_start + plen], int(phdr.uncompressed_page_size),
-		meta.codec)!
-
-	n := int(phdr.num_values)
-	mut cursor := 0
-	mut valid := []bool{len: n, init: true}
-	mut non_null_count := n
-	if is_optional {
-		if cursor + 4 > page_raw.len {
-			return error('io.from_parquet: missing definition level byte length')
+	mut n := 0
+	mut valid := []bool{}
+	mut non_null_count := 0
+	mut val_bytes := []u8{}
+	// Data Page V2 stores repetition levels, definition levels and values in
+	// that order. Only the values section may be compressed (`is_compressed`),
+	// and the level sections carry no length prefix: their sizes come from
+	// the page header.
+	if phdr.is_v2 {
+		n = int(phdr.num_values)
+		rep_len := int(phdr.rep_levels_byte_len)
+		def_len := int(phdr.def_levels_byte_len)
+		if rep_len < 0 || def_len < 0 || rep_len + def_len > plen {
+			return error('io.from_parquet: V2 level sections exceed page bounds')
 		}
-		def_len := int(i32(binary.little_endian_u32_at(page_raw, cursor)))
-		cursor += 4
-		if def_len < 0 || cursor + def_len > page_raw.len {
-			return error('io.from_parquet: definition levels exceed page bounds')
+		// A flat, non-repeated column has max repetition level 0, so a
+		// repetition section carries no information; some writers still emit
+		// one. Repeated data is rejected earlier in from_parquet by schema.
+		valid = []bool{len: n, init: true}
+		non_null_count = n
+		if is_optional && n > 0 {
+			if def_len == 0 {
+				return error('io.from_parquet: V2 page is missing definition levels')
+			}
+			def_levels := decode_rle_hybrid(data[payload_start + rep_len..payload_start + rep_len +
+				def_len], n, 1)!
+			non_null_count = 0
+			for i, dl in def_levels {
+				if dl == 0 {
+					valid[i] = false
+				} else {
+					valid[i] = true
+					non_null_count++
+				}
+			}
+		} else if !is_optional && def_len > 0 {
+			return error('io.from_parquet: V2 required column carries definition levels')
 		}
-		def_levels := decode_rle_hybrid(page_raw[cursor..cursor + def_len], n, 1)!
-		cursor += def_len
-		non_null_count = 0
-		for i, dl in def_levels {
-			if dl == 0 {
-				valid[i] = false
-			} else {
-				valid[i] = true
-				non_null_count++
+		values_start := payload_start + rep_len + def_len
+		if non_null_count == 0 {
+			// No values are stored for an all-null page, and the (possibly
+			// compressed) empty values section may not decode to bytes.
+			val_bytes = []u8{}
+		} else if phdr.is_compressed && meta.codec != pq_codec_uncompressed {
+			expected := int(phdr.uncompressed_page_size) - rep_len - def_len
+			if expected < 0 {
+				return error('io.from_parquet: V2 uncompressed page size smaller than level sections')
+			}
+			val_bytes = decompress_pq_page(data[values_start..payload_start + plen], expected,
+				meta.codec)!
+		} else {
+			val_bytes = data[values_start..payload_start + plen]
+		}
+	} else {
+		page_raw := decompress_pq_page(data[payload_start..payload_start + plen], int(phdr.uncompressed_page_size),
+			meta.codec)!
+		n = int(phdr.num_values)
+		valid = []bool{len: n, init: true}
+		non_null_count = n
+		mut cursor := 0
+		if is_optional {
+			if cursor + 4 > page_raw.len {
+				return error('io.from_parquet: missing definition level byte length')
+			}
+			def_len := int(i32(binary.little_endian_u32_at(page_raw, cursor)))
+			cursor += 4
+			if def_len < 0 || cursor + def_len > page_raw.len {
+				return error('io.from_parquet: definition levels exceed page bounds')
+			}
+			def_levels := decode_rle_hybrid(page_raw[cursor..cursor + def_len], n, 1)!
+			cursor += def_len
+			non_null_count = 0
+			for i, dl in def_levels {
+				if dl == 0 {
+					valid[i] = false
+				} else {
+					valid[i] = true
+					non_null_count++
+				}
 			}
 		}
+		val_bytes = page_raw[cursor..]
 	}
 
 	// Only PLAIN and dictionary value encodings are decoded; anything else
 	// (DELTA_*, BYTE_STREAM_SPLIT, ...) must fail loudly instead of being
 	// mis-decoded as PLAIN bytes.
 	if phdr.encoding != pq_enc_plain && phdr.encoding != pq_enc_rle_dictionary
-		&& phdr.encoding != 2 {
+		&& phdr.encoding != 2 && !(phdr.encoding == pq_enc_rle && dtype == .bool) {
 		return error('io.from_parquet: unsupported Parquet value encoding id=${phdr.encoding}')
 	}
-	val_bytes := page_raw[cursor..]
 	use_dict := phdr.encoding == pq_enc_rle_dictionary || phdr.encoding == 2
 	if use_dict && !meta.has_dict_offset {
 		return error('io.from_parquet: RLE_DICTIONARY page missing dictionary_page_offset')
@@ -1333,22 +1503,54 @@ fn decode_pq_data_page(data []u8, footer_start int, poff int, ls PqSchemaElem, d
 			return s_out, payload_start + plen
 		}
 		.bool {
-			needed := (non_null_count + 7) / 8
-			if val_bytes.len < needed {
-				return error('io.from_parquet: truncated PLAIN boolean payload')
-			}
 			mut out := []bool{len: n}
-			mut k := 0
-			for i in 0 .. n {
-				if valid[i] {
-					out[i] = ((val_bytes[k >> 3] >> (k & 7)) & 1) == 1
-					k++
+			if phdr.encoding == pq_enc_rle {
+				rle := decode_rle_booleans(val_bytes, non_null_count)!
+				mut k := 0
+				for i in 0 .. n {
+					if valid[i] {
+						out[i] = rle[k]
+						k++
+					}
+				}
+			} else {
+				needed := (non_null_count + 7) / 8
+				if val_bytes.len < needed {
+					return error('io.from_parquet: truncated PLAIN boolean payload')
+				}
+				mut k := 0
+				for i in 0 .. n {
+					if valid[i] {
+						out[i] = ((val_bytes[k >> 3] >> (k & 7)) & 1) == 1
+						k++
+					}
 				}
 			}
 			s_out := series.new_bool_nullable(ls.name, out, valid)!
 			return s_out, payload_start + plen
 		}
 	}
+}
+
+// decode_rle_booleans decodes an RLE-encoded BOOLEAN values section. Unlike
+// levels, the values section is prefixed with its 4-byte encoded length.
+fn decode_rle_booleans(raw []u8, count int) ![]bool {
+	if count == 0 {
+		return []bool{}
+	}
+	if raw.len < 4 {
+		return error('io.from_parquet: truncated RLE boolean length')
+	}
+	enc_len := int(i32(binary.little_endian_u32_at(raw, 0)))
+	if enc_len < 0 || 4 + enc_len > raw.len {
+		return error('io.from_parquet: RLE boolean payload exceeds page bounds')
+	}
+	bits := decode_rle_hybrid(raw[4..4 + enc_len], count, 1)!
+	mut out := []bool{cap: count}
+	for b in bits {
+		out << b == 1
+	}
+	return out
 }
 
 // decode_plain_i64_phys decodes PLAIN INT32 (sign-extended) or INT64 values.
