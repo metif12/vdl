@@ -47,14 +47,7 @@ pub fn from_csv(text string, cfg CsvReadConfig) !frame.DataFrame {
 	if cfg.max_bytes > 0 && text.len > cfg.max_bytes {
 		return error('io.from_csv: CSV byte size (${text.len}) exceeds max_bytes (${cfg.max_bytes})')
 	}
-	mut null_set := map[string]bool{}
-	mut max_null_len := 0
-	for tok in cfg.null_tokens {
-		null_set[tok] = true
-		if tok.len > max_null_len {
-			max_null_len = tok.len
-		}
-	}
+	null_tokens := cfg.null_tokens
 
 	// Fields are distributed straight into columns as records arrive, so
 	// no intermediate [][]string row matrix (and no second transpose
@@ -87,8 +80,16 @@ pub fn from_csv(text string, cfg CsvReadConfig) !frame.DataFrame {
 					col_names << 'column_${i}'
 				}
 			}
-			raw_cols = [][]string{len: col_count, init: []string{}}
-			valid_cols = [][]bool{len: col_count, init: []bool{}}
+			// Pre-size from the input's line count so the hot loop does not
+			// repeatedly grow and copy each column while appending.
+			estimated_rows := text.count('\n') + 1
+			column_cap := if cfg.max_rows > 0 && estimated_rows > cfg.max_rows + 1 {
+				cfg.max_rows + 1
+			} else {
+				estimated_rows
+			}
+			raw_cols = [][]string{len: col_count, init: []string{cap: column_cap}}
+			valid_cols = [][]bool{len: col_count, init: []bool{cap: column_cap}}
 			if cfg.has_header {
 				continue
 			}
@@ -98,7 +99,7 @@ pub fn from_csv(text string, cfg CsvReadConfig) !frame.DataFrame {
 		}
 		for c in 0 .. col_count {
 			cell := if c < rec.len { rec[c] } else { '' }
-			if cell.len <= max_null_len && cell in null_set {
+			if is_null_token(cell, null_tokens) {
 				valid_cols[c] << false
 				raw_cols[c] << ''
 			} else {
@@ -157,9 +158,11 @@ fn build_inferred_series(name string, raw []string, valid []bool, infer bool) !s
 	mut can_bool := true
 	mut can_i64 := true
 	mut can_f64 := true
-	mut bool_vals := []bool{len: n}
-	mut i64_vals := []i64{len: n}
-	mut f64_vals := []f64{len: n}
+	// Typed value arrays are allocated lazily: a string column never pays
+	// for 17 bytes per cell it will not use.
+	mut bool_vals := []bool{}
+	mut i64_vals := []i64{}
+	mut f64_vals := []f64{}
 	// While every cell so far parses as i64, the f64 parse is deferred:
 	// an integer string always parses as f64 too, so if a later cell
 	// breaks i64 the f64 values for earlier rows are backfilled then.
@@ -172,6 +175,9 @@ fn build_inferred_series(name string, raw []string, valid []bool, infer bool) !s
 		trimmed := trim_cell(cell)
 		if can_bool {
 			if v := parse_bool_strict(trimmed) {
+				if bool_vals.len == 0 {
+					bool_vals = []bool{len: n}
+				}
 				bool_vals[i] = v
 			} else {
 				can_bool = false
@@ -180,9 +186,12 @@ fn build_inferred_series(name string, raw []string, valid []bool, infer bool) !s
 		mut int_ok := false
 		if can_i64 {
 			// parse_int can never succeed on a float-shaped token.
-			if trimmed.contains('.') || trimmed.contains('e') || trimmed.contains('E') {
+			if has_float_marker(trimmed) {
 				can_i64 = false
 			} else if v := strconv.parse_int(trimmed, 10, 64) {
+				if i64_vals.len == 0 {
+					i64_vals = []i64{len: n}
+				}
 				i64_vals[i] = v
 				int_ok = true
 			} else {
@@ -196,9 +205,20 @@ fn build_inferred_series(name string, raw []string, valid []bool, infer bool) !s
 				if f64_deferred {
 					for j in 0 .. i {
 						if valid[j] {
-							f64_vals[j] = strconv.atof64(trim_cell(raw[j])) or {
-								can_f64 = false
-								0.0
+							if f64_vals.len == 0 {
+								f64_vals = []f64{len: n}
+							}
+							iv := i64_vals[j]
+							// Integers up to 2^53 are exactly representable, so
+							// widening the already parsed i64 is identical to
+							// re-parsing the cell text.
+							f64_vals[j] = if iv >= -9007199254740992 && iv <= 9007199254740992 {
+								f64(iv)
+							} else {
+								strconv.atof64(trim_cell(raw[j])) or {
+									can_f64 = false
+									0.0
+								}
 							}
 							if !can_f64 {
 								break
@@ -209,6 +229,9 @@ fn build_inferred_series(name string, raw []string, valid []bool, infer bool) !s
 				}
 				if can_f64 {
 					if v := strconv.atof64(trimmed) {
+						if f64_vals.len == 0 {
+							f64_vals = []f64{len: n}
+						}
 						f64_vals[i] = v
 					} else {
 						can_f64 = false
@@ -249,6 +272,28 @@ fn trim_cell(s string) string {
 		return s
 	}
 	return s[start..end]
+}
+
+// has_float_marker reports whether `s` contains a character that only a
+// floating-point literal can carry, in a single scan instead of three.
+fn has_float_marker(s string) bool {
+	for ch in s {
+		if ch == `.` || ch == `e` || ch == `E` {
+			return true
+		}
+	}
+	return false
+}
+
+// is_null_token reports whether `cell` exactly matches a configured null
+// token. A linear scan over a handful of short tokens beats hashing each cell.
+fn is_null_token(cell string, tokens []string) bool {
+	for tok in tokens {
+		if cell == tok {
+			return true
+		}
+	}
+	return false
 }
 
 fn parse_bool_strict(s string) ?bool {
