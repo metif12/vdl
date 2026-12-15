@@ -18,7 +18,10 @@ V2 fixtures golden_v2_{snappy,gzip,lz4_raw}.parquet (same 8-row typed
 table, V2 pages across codecs), golden_v2_plain_multipage.parquet (400 rows
 written with data_page_size=96 so V2 pages repeat within a chunk), and
 golden_v2_all_null.parquet (an all-null column whose compressed V2 values
-section is empty).
+section is empty), golden_delta_binary_packed.parquet (INT32/INT64 with
+DELTA_BINARY_PACKED across several blocks and one null), and
+golden_delta_byte_array.parquet (the same string column written with
+DELTA_BYTE_ARRAY and DELTA_LENGTH_BYTE_ARRAY).
 
 The V tests in ../io_test.v assert vdl reads these byte-exactly. The
 reverse direction (vdl writes, PyArrow reads) was verified manually with
@@ -123,6 +126,48 @@ def main():
         os.path.join(OUT, "golden_v2_all_null.parquet"),
         data_page_version="2.0",
         compression="zstd",
+        write_statistics=False,
+    )
+    # Delta encodings: 300 values force several 128-value blocks plus a
+    # partial last block, and the nulls make the encoded stream shorter than
+    # the logical row count.
+    n = 300
+    ints = [(i * 37) - 5000 for i in range(n)]
+    ints[7] = None
+    delta_int = pa.table(
+        {
+            "i64": pa.array(ints, pa.int64()),
+            "i32": pa.array(ints, pa.int32()),
+        }
+    )
+    pq.write_table(
+        delta_int,
+        os.path.join(OUT, "golden_delta_binary_packed.parquet"),
+        compression=None,
+        use_dictionary=False,
+        column_encoding={
+            "i64": "DELTA_BINARY_PACKED",
+            "i32": "DELTA_BINARY_PACKED",
+        },
+        write_statistics=False,
+    )
+    strs = [f"prefix_{i % 17}_{'x' * (i % 23)}" for i in range(n)]
+    strs[3] = None
+    delta_str = pa.table(
+        {
+            "dba": pa.array(strs, pa.string()),
+            "dlba": pa.array(strs, pa.string()),
+        }
+    )
+    pq.write_table(
+        delta_str,
+        os.path.join(OUT, "golden_delta_byte_array.parquet"),
+        compression=None,
+        use_dictionary=False,
+        column_encoding={
+            "dba": "DELTA_BYTE_ARRAY",
+            "dlba": "DELTA_LENGTH_BYTE_ARRAY",
+        },
         write_statistics=False,
     )
     print("regenerated goldens in", OUT)
