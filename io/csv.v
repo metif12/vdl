@@ -47,30 +47,38 @@ pub fn from_csv(text string, cfg CsvReadConfig) !frame.DataFrame {
 	if cfg.max_bytes > 0 && text.len > cfg.max_bytes {
 		return error('io.from_csv: CSV byte size (${text.len}) exceeds max_bytes (${cfg.max_bytes})')
 	}
-	mut null_set := map[string]bool{}
-	mut max_null_len := 0
-	for tok in cfg.null_tokens {
-		null_set[tok] = true
-		if tok.len > max_null_len {
-			max_null_len = tok.len
-		}
-	}
+	null_tokens := cfg.null_tokens
 
 	// Fields are distributed straight into columns as records arrive, so
 	// no intermediate [][]string row matrix (and no second transpose
 	// pass over every cell) is ever materialized.
 	mut reader := csv.new_reader(text, delimiter: cfg.delimiter, comment: cfg.comment)
+	// Fast path: when the input has no quoted fields, no comment byte and no
+	// bare carriage returns, the vlib reader's record semantics reduce to
+	// "split every non-empty line on the delimiter" (empty lines are skipped,
+	// a trailing \r before \n is stripped). Then records can be scanned
+	// directly, reusing one field buffer instead of allocating per row.
+	fast := can_scan_csv_fast(text, cfg.delimiter, cfg.comment)
+	mut fast_scanner := new_fast_csv_scanner(text, cfg.delimiter)
 	mut col_names := []string{}
 	mut col_count := -1
 	mut raw_cols := [][]string{}
 	mut valid_cols := [][]bool{}
 	mut data_rows := 0
+	mut rec := []string{}
 	for {
-		rec := reader.read() or {
-			if err.msg().contains('end of file') {
+		if fast {
+			if !fast_scanner.next_into(mut rec) {
 				break
 			}
-			return error('io.from_csv: ${err.msg()}')
+		} else {
+			slow_rec := reader.read() or {
+				if err.msg().contains('end of file') {
+					break
+				}
+				return error('io.from_csv: ${err.msg()}')
+			}
+			rec = slow_rec.clone()
 		}
 		if col_count < 0 {
 			col_count = rec.len
@@ -87,8 +95,16 @@ pub fn from_csv(text string, cfg CsvReadConfig) !frame.DataFrame {
 					col_names << 'column_${i}'
 				}
 			}
-			raw_cols = [][]string{len: col_count, init: []string{}}
-			valid_cols = [][]bool{len: col_count, init: []bool{}}
+			// Pre-size from the input's line count so the hot loop does not
+			// repeatedly grow and copy each column while appending.
+			estimated_rows := text.count('\n') + 1
+			column_cap := if cfg.max_rows > 0 && estimated_rows > cfg.max_rows + 1 {
+				cfg.max_rows + 1
+			} else {
+				estimated_rows
+			}
+			raw_cols = [][]string{len: col_count, init: []string{cap: column_cap}}
+			valid_cols = [][]bool{len: col_count, init: []bool{cap: column_cap}}
 			if cfg.has_header {
 				continue
 			}
@@ -98,7 +114,7 @@ pub fn from_csv(text string, cfg CsvReadConfig) !frame.DataFrame {
 		}
 		for c in 0 .. col_count {
 			cell := if c < rec.len { rec[c] } else { '' }
-			if cell.len <= max_null_len && cell in null_set {
+			if is_null_token(cell, null_tokens) {
 				valid_cols[c] << false
 				raw_cols[c] << ''
 			} else {
@@ -117,6 +133,74 @@ pub fn from_csv(text string, cfg CsvReadConfig) !frame.DataFrame {
 		result_cols << build_inferred_series(col_names[c], raw_cols[c], valid_cols[c], cfg.infer_types)!
 	}
 	return frame.new(result_cols)
+}
+
+// can_scan_csv_fast reports whether `text` can be tokenized by the plain line
+// scanner while still matching `vlib/encoding/csv`'s record semantics exactly:
+// a valid delimiter that is not the comment byte, no quoted fields, no comment
+// byte, and no carriage return outside a CRLF pair.
+fn can_scan_csv_fast(text string, delimiter u8, comment u8) bool {
+	if delimiter == 0 || delimiter == `"` || delimiter == `\r` || delimiter == `\n`
+		|| delimiter == comment {
+		return false
+	}
+	if text.contains('"') || text.contains(comment.ascii_str()) {
+		return false
+	}
+	if text.contains('\r') {
+		for i in 0 .. text.len {
+			if text[i] == `\r` && (i + 1 >= text.len || text[i + 1] != `\n`) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// FastCsvScanner tokenizes plain CSV text (see can_scan_csv_fast) line by line,
+// reusing the caller's record buffer across rows.
+struct FastCsvScanner {
+	text      string
+	delimiter u8
+mut:
+	pos int
+}
+
+fn new_fast_csv_scanner(text string, delimiter u8) FastCsvScanner {
+	return FastCsvScanner{
+		text:      text
+		delimiter: delimiter
+	}
+}
+
+// next_into fills `rec` with the next record, splitting the line on the
+// delimiter and stripping a trailing \r before \n (empty lines are skipped,
+// like the vlib reader). It returns false when no records remain.
+fn (mut s FastCsvScanner) next_into(mut rec []string) bool {
+	rec.clear()
+	for s.pos < s.text.len {
+		start := s.pos
+		mut end := s.pos
+		for end < s.text.len && s.text[end] != `\n` {
+			end++
+		}
+		s.pos = if end < s.text.len { end + 1 } else { end }
+		line_end := if end > start && s.text[end - 1] == `\r` { end - 1 } else { end }
+		if line_end == start {
+			// Empty line: the vlib reader skips it.
+			continue
+		}
+		mut field_start := start
+		for i in start .. line_end {
+			if s.text[i] == s.delimiter {
+				rec << s.text[field_start..i]
+				field_start = i + 1
+			}
+		}
+		rec << s.text[field_start..line_end]
+		return true
+	}
+	return false
 }
 
 // to_csv serializes a `frame.DataFrame` to CSV using `vlib/encoding/csv`.
@@ -157,9 +241,11 @@ fn build_inferred_series(name string, raw []string, valid []bool, infer bool) !s
 	mut can_bool := true
 	mut can_i64 := true
 	mut can_f64 := true
-	mut bool_vals := []bool{len: n}
-	mut i64_vals := []i64{len: n}
-	mut f64_vals := []f64{len: n}
+	// Typed value arrays are allocated lazily: a string column never pays
+	// for 17 bytes per cell it will not use.
+	mut bool_vals := []bool{}
+	mut i64_vals := []i64{}
+	mut f64_vals := []f64{}
 	// While every cell so far parses as i64, the f64 parse is deferred:
 	// an integer string always parses as f64 too, so if a later cell
 	// breaks i64 the f64 values for earlier rows are backfilled then.
@@ -172,6 +258,9 @@ fn build_inferred_series(name string, raw []string, valid []bool, infer bool) !s
 		trimmed := trim_cell(cell)
 		if can_bool {
 			if v := parse_bool_strict(trimmed) {
+				if bool_vals.len == 0 {
+					bool_vals = []bool{len: n}
+				}
 				bool_vals[i] = v
 			} else {
 				can_bool = false
@@ -180,9 +269,12 @@ fn build_inferred_series(name string, raw []string, valid []bool, infer bool) !s
 		mut int_ok := false
 		if can_i64 {
 			// parse_int can never succeed on a float-shaped token.
-			if trimmed.contains('.') || trimmed.contains('e') || trimmed.contains('E') {
+			if has_float_marker(trimmed) {
 				can_i64 = false
 			} else if v := strconv.parse_int(trimmed, 10, 64) {
+				if i64_vals.len == 0 {
+					i64_vals = []i64{len: n}
+				}
 				i64_vals[i] = v
 				int_ok = true
 			} else {
@@ -196,9 +288,20 @@ fn build_inferred_series(name string, raw []string, valid []bool, infer bool) !s
 				if f64_deferred {
 					for j in 0 .. i {
 						if valid[j] {
-							f64_vals[j] = strconv.atof64(trim_cell(raw[j])) or {
-								can_f64 = false
-								0.0
+							if f64_vals.len == 0 {
+								f64_vals = []f64{len: n}
+							}
+							iv := i64_vals[j]
+							// Integers up to 2^53 are exactly representable, so
+							// widening the already parsed i64 is identical to
+							// re-parsing the cell text.
+							f64_vals[j] = if iv >= -9007199254740992 && iv <= 9007199254740992 {
+								f64(iv)
+							} else {
+								strconv.atof64(trim_cell(raw[j])) or {
+									can_f64 = false
+									0.0
+								}
 							}
 							if !can_f64 {
 								break
@@ -209,6 +312,9 @@ fn build_inferred_series(name string, raw []string, valid []bool, infer bool) !s
 				}
 				if can_f64 {
 					if v := strconv.atof64(trimmed) {
+						if f64_vals.len == 0 {
+							f64_vals = []f64{len: n}
+						}
 						f64_vals[i] = v
 					} else {
 						can_f64 = false
@@ -249,6 +355,28 @@ fn trim_cell(s string) string {
 		return s
 	}
 	return s[start..end]
+}
+
+// has_float_marker reports whether `s` contains a character that only a
+// floating-point literal can carry, in a single scan instead of three.
+fn has_float_marker(s string) bool {
+	for ch in s {
+		if ch == `.` || ch == `e` || ch == `E` {
+			return true
+		}
+	}
+	return false
+}
+
+// is_null_token reports whether `cell` exactly matches a configured null
+// token. A linear scan over a handful of short tokens beats hashing each cell.
+fn is_null_token(cell string, tokens []string) bool {
+	for tok in tokens {
+		if cell == tok {
+			return true
+		}
+	}
+	return false
 }
 
 fn parse_bool_strict(s string) ?bool {
