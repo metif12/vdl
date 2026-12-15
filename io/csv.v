@@ -53,17 +53,32 @@ pub fn from_csv(text string, cfg CsvReadConfig) !frame.DataFrame {
 	// no intermediate [][]string row matrix (and no second transpose
 	// pass over every cell) is ever materialized.
 	mut reader := csv.new_reader(text, delimiter: cfg.delimiter, comment: cfg.comment)
+	// Fast path: when the input has no quoted fields, no comment byte and no
+	// bare carriage returns, the vlib reader's record semantics reduce to
+	// "split every non-empty line on the delimiter" (empty lines are skipped,
+	// a trailing \r before \n is stripped). Then records can be scanned
+	// directly, reusing one field buffer instead of allocating per row.
+	fast := can_scan_csv_fast(text, cfg.delimiter, cfg.comment)
+	mut fast_scanner := new_fast_csv_scanner(text, cfg.delimiter)
 	mut col_names := []string{}
 	mut col_count := -1
 	mut raw_cols := [][]string{}
 	mut valid_cols := [][]bool{}
 	mut data_rows := 0
+	mut rec := []string{}
 	for {
-		rec := reader.read() or {
-			if err.msg().contains('end of file') {
+		if fast {
+			if !fast_scanner.next_into(mut rec) {
 				break
 			}
-			return error('io.from_csv: ${err.msg()}')
+		} else {
+			slow_rec := reader.read() or {
+				if err.msg().contains('end of file') {
+					break
+				}
+				return error('io.from_csv: ${err.msg()}')
+			}
+			rec = slow_rec.clone()
 		}
 		if col_count < 0 {
 			col_count = rec.len
@@ -118,6 +133,74 @@ pub fn from_csv(text string, cfg CsvReadConfig) !frame.DataFrame {
 		result_cols << build_inferred_series(col_names[c], raw_cols[c], valid_cols[c], cfg.infer_types)!
 	}
 	return frame.new(result_cols)
+}
+
+// can_scan_csv_fast reports whether `text` can be tokenized by the plain line
+// scanner while still matching `vlib/encoding/csv`'s record semantics exactly:
+// a valid delimiter that is not the comment byte, no quoted fields, no comment
+// byte, and no carriage return outside a CRLF pair.
+fn can_scan_csv_fast(text string, delimiter u8, comment u8) bool {
+	if delimiter == 0 || delimiter == `"` || delimiter == `\r` || delimiter == `\n`
+		|| delimiter == comment {
+		return false
+	}
+	if text.contains('"') || text.contains(comment.ascii_str()) {
+		return false
+	}
+	if text.contains('\r') {
+		for i in 0 .. text.len {
+			if text[i] == `\r` && (i + 1 >= text.len || text[i + 1] != `\n`) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// FastCsvScanner tokenizes plain CSV text (see can_scan_csv_fast) line by line,
+// reusing the caller's record buffer across rows.
+struct FastCsvScanner {
+	text      string
+	delimiter u8
+mut:
+	pos int
+}
+
+fn new_fast_csv_scanner(text string, delimiter u8) FastCsvScanner {
+	return FastCsvScanner{
+		text:      text
+		delimiter: delimiter
+	}
+}
+
+// next_into fills `rec` with the next record, splitting the line on the
+// delimiter and stripping a trailing \r before \n (empty lines are skipped,
+// like the vlib reader). It returns false when no records remain.
+fn (mut s FastCsvScanner) next_into(mut rec []string) bool {
+	rec.clear()
+	for s.pos < s.text.len {
+		start := s.pos
+		mut end := s.pos
+		for end < s.text.len && s.text[end] != `\n` {
+			end++
+		}
+		s.pos = if end < s.text.len { end + 1 } else { end }
+		line_end := if end > start && s.text[end - 1] == `\r` { end - 1 } else { end }
+		if line_end == start {
+			// Empty line: the vlib reader skips it.
+			continue
+		}
+		mut field_start := start
+		for i in start .. line_end {
+			if s.text[i] == s.delimiter {
+				rec << s.text[field_start..i]
+				field_start = i + 1
+			}
+		}
+		rec << s.text[field_start..line_end]
+		return true
+	}
+	return false
 }
 
 // to_csv serializes a `frame.DataFrame` to CSV using `vlib/encoding/csv`.
