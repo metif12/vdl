@@ -330,3 +330,40 @@ fn test_parquet_reads_v2_all_null_page() {
 		assert n.is_null(r)
 	}
 }
+
+fn test_parquet_reads_delta_binary_packed() {
+	// 300 values span several 128-value blocks plus a padded partial block,
+	// and one null shortens the encoded stream relative to the row count.
+	raw := $embed_file('testdata/golden_delta_binary_packed.parquet')
+	df := from_parquet(raw.to_bytes())!
+	assert df.height() == 300
+	for name in ['i64', 'i32'] {
+		col := df.column(name)!
+		assert col.dtype == .i64
+		for r in 0 .. 300 {
+			if r == 7 {
+				assert col.is_null(r)
+			} else {
+				assert col.get_i64(r)! == i64((r * 37) - 5000)
+			}
+		}
+	}
+}
+
+fn test_parquet_reads_delta_byte_array() {
+	// The same strings are written with DELTA_BYTE_ARRAY (prefix + suffix) and
+	// DELTA_LENGTH_BYTE_ARRAY (lengths + bytes).
+	raw := $embed_file('testdata/golden_delta_byte_array.parquet')
+	df := from_parquet(raw.to_bytes())!
+	assert df.height() == 300
+	for name in ['dba', 'dlba'] {
+		col := df.column(name)!
+		for r in 0 .. 300 {
+			if r == 3 {
+				assert col.is_null(r)
+			} else {
+				assert col.get_string(r)! == 'prefix_${r % 17}_${'x'.repeat(r % 23)}'
+			}
+		}
+	}
+}

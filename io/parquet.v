@@ -33,6 +33,9 @@ const pq_rep_repeated = i32(2)
 // Parquet Encoding identifiers.
 const pq_enc_plain = i32(0)
 const pq_enc_rle = i32(3)
+const pq_enc_delta_binary_packed = i32(5)
+const pq_enc_delta_length_byte_array = i32(6)
+const pq_enc_delta_byte_array = i32(7)
 const pq_enc_rle_dictionary = i32(8)
 
 // Parquet PageType identifiers.
@@ -598,6 +601,160 @@ fn read_uvarint_from(src []u8, start int) !(u32, int) {
 		shift += 7
 	}
 	return error('io.parquet: invalid uvarint in RLE stream')
+}
+
+// PqByteReader is a bounds-checked cursor over an encoded Parquet payload.
+struct PqByteReader {
+	data []u8
+mut:
+	pos int
+}
+
+fn (mut r PqByteReader) read_u8() !u8 {
+	if r.pos >= r.data.len {
+		return error('io.from_parquet: unexpected end of encoded values')
+	}
+	b := r.data[r.pos]
+	r.pos++
+	return b
+}
+
+fn (mut r PqByteReader) read_uvarint() !u64 {
+	mut val := u64(0)
+	mut shift := u32(0)
+	for {
+		b := r.read_u8()!
+		if shift >= 64 {
+			return error('io.from_parquet: varint overflow')
+		}
+		val |= u64(b & 0x7f) << shift
+		if (b & 0x80) == 0 {
+			return val
+		}
+		shift += 7
+	}
+	return val
+}
+
+fn (mut r PqByteReader) read_zigzag_i64() !i64 {
+	u := r.read_uvarint()!
+	return i64(u >> 1) ^ -i64(u & 1)
+}
+
+// decode_delta_binary_packed decodes the DELTA_BINARY_PACKED encoding used for
+// INT32/INT64 values. The header carries the first value; every block stores a
+// min-delta plus bit-packed deltas in fixed-size miniblocks. The final block is
+// padded: its unused miniblocks still carry a bit-width byte but no data, so
+// every header byte is consumed to leave `r.pos` at the end of the stream.
+fn decode_delta_binary_packed(mut r PqByteReader, count int) ![]i64 {
+	if count == 0 {
+		return []i64{}
+	}
+	block_size := int(r.read_uvarint()!)
+	mini_per_block := int(r.read_uvarint()!)
+	total := int(r.read_uvarint()!)
+	first := r.read_zigzag_i64()!
+	if block_size <= 0 || mini_per_block <= 0 || block_size % mini_per_block != 0 {
+		return error('io.from_parquet: invalid DELTA_BINARY_PACKED header (block=${block_size}, miniblocks=${mini_per_block})')
+	}
+	if total != count {
+		return error('io.from_parquet: DELTA_BINARY_PACKED declares ${total} values, expected ${count}')
+	}
+	values_per_mini := block_size / mini_per_block
+	mut out := []i64{cap: count}
+	out << first
+	mut current := first
+	for out.len < total {
+		min_delta := r.read_zigzag_i64()!
+		// All miniblock bit widths of a block come before the miniblock
+		// bodies. Widths of unneeded trailing miniblocks are still present
+		// and carry no body, so only inspect widths that will be read.
+		mut widths := []int{cap: mini_per_block}
+		for _ in 0 .. mini_per_block {
+			widths << int(r.read_u8()!)
+		}
+		for m in 0 .. mini_per_block {
+			remaining := total - out.len
+			if remaining <= 0 {
+				continue
+			}
+			bit_width := widths[m]
+			if bit_width > 64 {
+				return error('io.from_parquet: invalid DELTA_BINARY_PACKED bit width ${bit_width}')
+			}
+			// The last miniblock is padded to a full miniblock body, so
+			// always unpack `values_per_mini` values and only keep the ones
+			// still needed; reading fewer would desync the stream.
+			mut bit_buf := u64(0)
+			mut bits := 0
+			for _ in 0 .. values_per_mini {
+				for bits < bit_width {
+					b := r.read_u8()!
+					bit_buf |= u64(b) << u32(bits)
+					bits += 8
+				}
+				mut delta := u64(0)
+				if bit_width == 64 {
+					delta = bit_buf
+					bit_buf = 0
+					bits = 0
+				} else if bit_width > 0 {
+					delta = bit_buf & ((u64(1) << u32(bit_width)) - 1)
+					bit_buf >>= u32(bit_width)
+					bits -= bit_width
+				}
+				if out.len < total {
+					// Two's-complement wrap-around is the specified behaviour
+					// for overflowing deltas; V's integer arithmetic wraps.
+					current = current + min_delta
+					current = current + i64(delta)
+					out << current
+				}
+			}
+		}
+	}
+	return out
+}
+
+// decode_delta_length_byte_array decodes DELTA_LENGTH_BYTE_ARRAY: the lengths
+// are a DELTA_BINARY_PACKED stream followed by the concatenated bytes.
+fn decode_delta_length_byte_array(raw []u8, count int) ![]string {
+	mut r := PqByteReader{
+		data: raw
+	}
+	lens := decode_delta_binary_packed(mut r, count)!
+	mut out := []string{cap: count}
+	for l in lens {
+		ln := int(l)
+		if ln < 0 || r.pos + ln > r.data.len {
+			return error('io.from_parquet: DELTA_LENGTH_BYTE_ARRAY length ${ln} exceeds payload')
+		}
+		out << r.data[r.pos..r.pos + ln].bytestr()
+		r.pos += ln
+	}
+	return out
+}
+
+// decode_delta_byte_array decodes DELTA_BYTE_ARRAY: prefix lengths as
+// DELTA_BINARY_PACKED, then the suffixes as DELTA_LENGTH_BYTE_ARRAY.
+fn decode_delta_byte_array(raw []u8, count int) ![]string {
+	mut r := PqByteReader{
+		data: raw
+	}
+	prefix_lens := decode_delta_binary_packed(mut r, count)!
+	suffixes := decode_delta_length_byte_array(r.data[r.pos..], count)!
+	mut out := []string{cap: count}
+	mut prev := ''
+	for i in 0 .. count {
+		pl := int(prefix_lens[i])
+		if pl < 0 || pl > prev.len {
+			return error('io.from_parquet: DELTA_BYTE_ARRAY prefix length ${pl} exceeds previous value')
+		}
+		val := prev[..pl] + suffixes[i]
+		out << val
+		prev = val
+	}
+	return out
 }
 
 fn encode_column_plain_non_null(col series.Series) []u8 {
@@ -1403,7 +1560,10 @@ fn decode_pq_data_page(data []u8, footer_start int, poff int, ls PqSchemaElem, d
 	// (DELTA_*, BYTE_STREAM_SPLIT, ...) must fail loudly instead of being
 	// mis-decoded as PLAIN bytes.
 	if phdr.encoding != pq_enc_plain && phdr.encoding != pq_enc_rle_dictionary
-		&& phdr.encoding != 2 && !(phdr.encoding == pq_enc_rle && dtype == .bool) {
+		&& phdr.encoding != 2 && !(phdr.encoding == pq_enc_rle && dtype == .bool)
+		&& !(phdr.encoding == pq_enc_delta_binary_packed && dtype == .i64)
+		&& !((phdr.encoding == pq_enc_delta_length_byte_array
+			|| phdr.encoding == pq_enc_delta_byte_array) && dtype == .string) {
 		return error('io.from_parquet: unsupported Parquet value encoding id=${phdr.encoding}')
 	}
 	use_dict := phdr.encoding == pq_enc_rle_dictionary || phdr.encoding == 2
@@ -1450,7 +1610,19 @@ fn decode_pq_data_page(data []u8, footer_start int, poff int, ls PqSchemaElem, d
 		}
 		.i64 {
 			mut out := []i64{len: n}
-			if use_dict {
+			if phdr.encoding == pq_enc_delta_binary_packed {
+				mut r := PqByteReader{
+					data: val_bytes
+				}
+				dense := decode_delta_binary_packed(mut r, non_null_count)!
+				mut k := 0
+				for i in 0 .. n {
+					if valid[i] {
+						out[i] = dense[k]
+						k++
+					}
+				}
+			} else if use_dict {
 				mut k := 0
 				for i in 0 .. n {
 					if valid[i] {
@@ -1477,7 +1649,21 @@ fn decode_pq_data_page(data []u8, footer_start int, poff int, ls PqSchemaElem, d
 		}
 		.string {
 			mut out := []string{len: n}
-			if use_dict {
+			if phdr.encoding == pq_enc_delta_length_byte_array
+				|| phdr.encoding == pq_enc_delta_byte_array {
+				dense := if phdr.encoding == pq_enc_delta_length_byte_array {
+					decode_delta_length_byte_array(val_bytes, non_null_count)!
+				} else {
+					decode_delta_byte_array(val_bytes, non_null_count)!
+				}
+				mut k := 0
+				for i in 0 .. n {
+					if valid[i] {
+						out[i] = dense[k]
+						k++
+					}
+				}
+			} else if use_dict {
 				mut k := 0
 				for i in 0 .. n {
 					if valid[i] {

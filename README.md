@@ -29,7 +29,7 @@
 
 Typed columnar `Series` and `DataFrame`s, bounded CSV & JSONL I/O, Apache Arrow IPC Stream/File,
 Parquet subset (`UNCOMPRESSED` / `SNAPPY` / `GZIP` / `ZSTD` / `LZ4_RAW` + `PLAIN` /
-`RLE_DICTIONARY`), a lazy query
+`RLE_DICTIONARY` / `DELTA_*`), a lazy query
 optimizer (`explain()`), interoperability bridges (`vlib/x/dataframe`, `vsl.la.Matrix[f64]`,
 optional `-d vdl_vtl` `vtl.Tensor[f64]`), and vector similarity search (`vdl.vector`) for V
 `0.5.3+`.
@@ -90,7 +90,8 @@ fn main() {
 - `PAR1` leading and trailing magic + Apache Thrift `TCompactProtocol` metadata
 - Flat `REQUIRED` and `OPTIONAL` columns (`BOOLEAN`, `INT32`, `INT64`, `FLOAT`,
   `DOUBLE`, `BYTE_ARRAY`/`UTF8`)
-- Data Page V1 and V2, `PLAIN` / `RLE_DICTIONARY` values, and RLE-encoded booleans
+- Data Page V1 and V2, `PLAIN` / `RLE_DICTIONARY` values, RLE-encoded booleans, and
+  `DELTA_BINARY_PACKED` / `DELTA_LENGTH_BYTE_ARRAY` / `DELTA_BYTE_ARRAY`
 - `UNCOMPRESSED`, `SNAPPY` (`vlib/compress/snappy`), `GZIP` (`vlib/compress/gzip`),
   `ZSTD` (`vlib/compress/zstd`), and `LZ4_RAW`
 
