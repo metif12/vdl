@@ -13,7 +13,12 @@ Files: golden.parquet (plain, no dict), golden_snappy_dict.parquet
 golden_multipage.parquet (4000 rows i=0..3999 / s="v{i%7}" written with
 data_page_size=256 so each column chunk spans many data pages),
 golden_int32_float32{,_dict}.parquet (INT32/FLOAT columns with nulls and
-range extremes; vdl widens them losslessly to i64/f64).
+range extremes; vdl widens them losslessly to i64/f64), and the Data Page
+V2 fixtures golden_v2_{snappy,gzip,lz4_raw}.parquet (same 8-row typed
+table, V2 pages across codecs), golden_v2_plain_multipage.parquet (400 rows
+written with data_page_size=96 so V2 pages repeat within a chunk), and
+golden_v2_all_null.parquet (an all-null column whose compressed V2 values
+section is empty).
 
 The V tests in ../io_test.v assert vdl reads these byte-exactly. The
 reverse direction (vdl writes, PyArrow reads) was verified manually with
@@ -75,6 +80,50 @@ def main():
     )
     pq.write_table(
         narrow, os.path.join(OUT, "golden_int32_float32_dict.parquet")
+    )
+    v2 = pa.table(
+        {
+            "i": pa.array([1, -2, None, 4000000000, 5, None, 7, 8], pa.int64()),
+            "f": pa.array([1.5, -0.25, None, 3.0, 5.5, None, 7.25, 8.0], pa.float64()),
+            "s": pa.array(["alpha", None, "gamma", "", "e", None, "g", "h"], pa.string()),
+            "b": pa.array([True, False, None, True, False, None, True, False], pa.bool_()),
+        }
+    )
+    for name, compression, use_dictionary in [
+        ("golden_v2_snappy.parquet", "snappy", True),
+        ("golden_v2_gzip.parquet", "gzip", False),
+        ("golden_v2_lz4_raw.parquet", "lz4", False),
+    ]:
+        pq.write_table(
+            v2,
+            os.path.join(OUT, name),
+            data_page_version="2.0",
+            compression=compression,
+            use_dictionary=use_dictionary,
+            write_statistics=False,
+        )
+    v2_multi = pa.table(
+        {
+            "i": pa.array(list(range(400)), pa.int64()),
+            "s": pa.array([f"v{i % 5}" for i in range(400)], pa.string()),
+        }
+    )
+    pq.write_table(
+        v2_multi,
+        os.path.join(OUT, "golden_v2_plain_multipage.parquet"),
+        data_page_version="2.0",
+        compression=None,
+        use_dictionary=False,
+        data_page_size=96,
+        write_statistics=False,
+    )
+    all_null = pa.table({"n": pa.array([None] * 8, pa.int64())})
+    pq.write_table(
+        all_null,
+        os.path.join(OUT, "golden_v2_all_null.parquet"),
+        data_page_version="2.0",
+        compression="zstd",
+        write_statistics=False,
     )
     print("regenerated goldens in", OUT)
 
