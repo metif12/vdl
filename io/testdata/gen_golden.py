@@ -24,7 +24,8 @@ golden_delta_byte_array.parquet (the same string column written with
 DELTA_BYTE_ARRAY and DELTA_LENGTH_BYTE_ARRAY), golden_int96_timestamp.parquet
 (deprecated INT96 timestamps, read back as i64 nanoseconds), and
 golden_byte_stream_split.parquet (BYTE_STREAM_SPLIT over f64/f32/i64/i32),
-and golden_flba{,_dict}.parquet (FIXED_LEN_BYTE_ARRAY, plain and dictionary).
+and golden_flba{,_dict}.parquet (FIXED_LEN_BYTE_ARRAY, plain and dictionary),
+golden_v2_required.parquet (REQUIRED columns in V2 pages).
 
 The V tests in ../io_test.v assert vdl reads these byte-exactly. The
 reverse direction (vdl writes, PyArrow reads) was verified manually with
@@ -241,6 +242,24 @@ def main():
         write_statistics=False,
     )
     pq.write_table(flba, os.path.join(OUT, "golden_flba_dict.parquet"))
+    # REQUIRED (non-nullable) columns in Data Page V2: no definition levels.
+    required_schema = pa.schema(
+        [
+            pa.field("i", pa.int64(), nullable=False),
+            pa.field("s", pa.string(), nullable=False),
+        ]
+    )
+    required = pa.Table.from_arrays(
+        [pa.array([1, 2, 3, 4], pa.int64()), pa.array(["a", "b", "c", "d"], pa.string())],
+        schema=required_schema,
+    )
+    pq.write_table(
+        required,
+        os.path.join(OUT, "golden_v2_required.parquet"),
+        data_page_version="2.0",
+        compression="snappy",
+        write_statistics=False,
+    )
     print("regenerated goldens in", OUT)
 
 

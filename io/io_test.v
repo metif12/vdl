@@ -479,6 +479,122 @@ fn test_lz4_frame_format() {
 	framed << le32(0)
 	got := lz4_frame_decompress(framed, payload.len)!
 	assert got.bytestr() == payload.bytestr()
+
+	// Second frame: block and content checksums present (both skipped), plus
+	// one uncompressed block.
+	mut framed2 := [u8(0x04), 0x22, 0x4D, 0x18, 0x74, 0x40, 0x00]
+	framed2 << le32(u32(payload.len) | 0x80000000)
+	framed2 << payload
+	framed2 << le32(0x11223344) // block checksum
+	framed2 << le32(0) // end mark
+	framed2 << le32(0x55667788) // content checksum
+	assert lz4_frame_decompress(framed2, payload.len)!.bytestr() == payload.bytestr()
+	// The dispatcher must recognise the frame magic too.
+	assert lz4_decompress_compat(framed2, payload.len)!.bytestr() == payload.bytestr()
+}
+
+fn test_flba_rejects_invalid_type_length() {
+	if _ := decode_plain_string_phys([u8(1), 2, 3, 4], 1, pq_type_fixed_len_byte_array, 0) {
+		assert false, 'zero FLBA type_length must be rejected'
+	}
+	if _ := decode_plain_string_phys([u8(1), 2, 3, 4], 1, pq_type_fixed_len_byte_array, -1) {
+		assert false, 'negative FLBA type_length must be rejected'
+	}
+}
+
+fn test_parquet_reads_v2_required_columns() {
+	// REQUIRED columns carry no definition levels, unlike the other V2
+	// goldens, which are all OPTIONAL.
+	raw := $embed_file('testdata/golden_v2_required.parquet')
+	df := from_parquet(raw.to_bytes())!
+	assert df.height() == 4
+	icol := df.column('i')!
+	scol := df.column('s')!
+	for r in 0 .. 4 {
+		assert icol.get_i64(r)! == i64(r + 1)
+		assert scol.get_string(r)! == 'abcd'[r..r + 1]
+	}
+}
+
+fn test_parquet_reads_empty_v2_page() {
+	// A legal Data Page V2 with zero values has no level sections at all;
+	// an optional column must not demand definition levels for it.
+	mut w := new_thrift_writer(32)
+	w.write_struct_begin()
+	w.write_i32_field(1, pq_page_data_v2)
+	w.write_i32_field(2, 0)
+	w.write_i32_field(3, 0)
+	w.write_field_begin(8, tc_struct)
+	w.write_struct_begin()
+	w.write_i32_field(1, 0) // num_values
+	w.write_i32_field(4, pq_enc_plain)
+	w.write_i32_field(5, 0) // definition levels byte length
+	w.write_i32_field(6, 0) // repetition levels byte length
+	w.write_struct_end()
+	w.write_struct_end()
+	mut data := [u8(0), 0, 0, 0]
+	data << w.buf
+	meta := PqColumnMeta{
+		pq_type:    pq_type_int64
+		codec:      pq_codec_uncompressed
+		num_values: 0
+	}
+	ls := PqSchemaElem{
+		name:     'x'
+		has_type: true
+		pq_type:  pq_type_int64
+		has_rep:  true
+		rep_type: pq_rep_optional
+	}
+	page, next := decode_pq_data_page(data, data.len, 4, ls, .i64, meta, true, 0, false,
+		[]f64{}, []i64{}, []string{})!
+	assert page.len() == 0
+	assert next == data.len
+}
+
+fn test_parquet_discovers_dictionary_page_at_data_offset() {
+	// A writer may place the dictionary page at data_page_offset without
+	// recording dictionary_page_offset (or record 0). Build such a file from
+	// the module's own page and footer writers.
+	df := frame.new([series.new_i64('v', [i64(10), 20, 10])])!
+	mut dict_raw := []u8{}
+	append_i64_le(mut dict_raw, 10)
+	append_i64_le(mut dict_raw, 20)
+	dict_hdr := encode_pq_dictionary_page_header(i32(dict_raw.len), i32(dict_raw.len), 2)
+	mut idx_raw := []u8{}
+	idx_raw << u8(1) // dictionary index bit width
+	idx_raw << encode_rle_hybrid([u32(0), 1, 0], 1)
+	data_hdr := encode_pq_data_page_header(i32(idx_raw.len), i32(idx_raw.len), 3,
+		pq_enc_rle_dictionary)
+
+	mut out := parquet_magic.clone()
+	out << dict_hdr
+	out << dict_raw
+	out << data_hdr
+	out << idx_raw
+	chunk_len := i64(dict_hdr.len + dict_raw.len + data_hdr.len + idx_raw.len)
+	footer := encode_pq_file_metadata(df, [
+		PqColumnMeta{
+			pq_type:                 pq_type_int64
+			encodings:               [pq_enc_rle_dictionary, pq_enc_plain]
+			path_in_schema:          ['v']
+			codec:                   pq_codec_uncompressed
+			num_values:              3
+			total_uncompressed_size: chunk_len
+			total_compressed_size:   chunk_len
+			data_page_offset:        4
+		},
+	], [i64(4)], chunk_len)
+	out << footer
+	append_i32_le(mut out, i32(footer.len))
+	out << parquet_magic
+
+	decoded := from_parquet(out)!
+	assert decoded.height() == 3
+	vcol := decoded.column('v')!
+	assert vcol.get_i64(0)! == 10
+	assert vcol.get_i64(1)! == 20
+	assert vcol.get_i64(2)! == 10
 }
 
 fn test_lz4_codec_dispatch_prefers_raw_for_bare_blocks() {
