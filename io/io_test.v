@@ -334,6 +334,7 @@ fn test_parquet_reads_v2_all_null_page() {
 fn test_parquet_reads_delta_binary_packed() {
 	// 300 values span several 128-value blocks plus a padded partial block,
 	// and one null shortens the encoded stream relative to the row count.
+	// i64_wide forces bit widths above 56 and i32_wrap forces 32-bit wrapping.
 	raw := $embed_file('testdata/golden_delta_binary_packed.parquet')
 	df := from_parquet(raw.to_bytes())!
 	assert df.height() == 300
@@ -347,6 +348,17 @@ fn test_parquet_reads_delta_binary_packed() {
 				assert col.get_i64(r)! == i64((r * 37) - 5000)
 			}
 		}
+	}
+	wide := df.column('i64_wide')!
+	wrap := df.column('i32_wrap')!
+	for r in 0 .. 300 {
+		expected_wide := if r % 2 == 0 {
+			(i64(1) << 62) - r * 123456789123
+		} else {
+			-(i64(1) << 62) + r * 987654321987
+		}
+		assert wide.get_i64(r)! == expected_wide
+		assert wrap.get_i64(r)! == i64(i32(r * 2654435761))
 	}
 }
 

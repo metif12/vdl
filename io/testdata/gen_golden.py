@@ -136,10 +136,21 @@ def main():
     n = 300
     ints = [(i * 37) - 5000 for i in range(n)]
     ints[7] = None
+    i64_wide = []
+    i32_wrap = []
+    for i in range(n):
+        if i % 2 == 0:
+            i64_wide.append((1 << 62) - i * 123456789123)
+        else:
+            i64_wide.append(-(1 << 62) + i * 987654321987)
+        u = (i * 2654435761) % (1 << 32)
+        i32_wrap.append(u - (1 << 32) if u >= (1 << 31) else u)
     delta_int = pa.table(
         {
             "i64": pa.array(ints, pa.int64()),
             "i32": pa.array(ints, pa.int32()),
+            "i64_wide": pa.array(i64_wide, pa.int64()),
+            "i32_wrap": pa.array(i32_wrap, pa.int32()),
         }
     )
     pq.write_table(
@@ -150,6 +161,8 @@ def main():
         column_encoding={
             "i64": "DELTA_BINARY_PACKED",
             "i32": "DELTA_BINARY_PACKED",
+            "i64_wide": "DELTA_BINARY_PACKED",
+            "i32_wrap": "DELTA_BINARY_PACKED",
         },
         write_statistics=False,
     )

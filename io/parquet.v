@@ -818,25 +818,21 @@ fn decode_delta_binary_packed(mut r PqByteReader, count int) ![]i64 {
 			}
 			// The last miniblock is padded to a full miniblock body, so
 			// always unpack `values_per_mini` values and only keep the ones
-			// still needed; reading fewer would desync the stream.
-			mut bit_buf := u64(0)
+			// still needed; reading fewer would desync the stream. u128
+			// holds the leftover bits for bit widths above 56 without
+			// losing any to the accumulator's width.
+			mut bit_buf := u128(0)
 			mut bits := 0
 			for _ in 0 .. values_per_mini {
 				for bits < bit_width {
 					b := r.read_u8()!
-					bit_buf |= u64(b) << u32(bits)
+					bit_buf |= u128(b) << u32(bits)
 					bits += 8
 				}
-				mut delta := u64(0)
-				if bit_width == 64 {
-					delta = bit_buf
-					bit_buf = 0
-					bits = 0
-				} else if bit_width > 0 {
-					delta = bit_buf & ((u64(1) << u32(bit_width)) - 1)
-					bit_buf >>= u32(bit_width)
-					bits -= bit_width
-				}
+				mask := (u128(1) << u32(bit_width)) - 1
+				delta := u64(bit_buf & mask)
+				bit_buf >>= u32(bit_width)
+				bits -= bit_width
 				if out.len < total {
 					// Two's-complement wrap-around is the specified behaviour
 					// for overflowing deltas; V's integer arithmetic wraps.
@@ -1812,7 +1808,12 @@ fn decode_pq_data_page(data []u8, footer_start int, poff int, ls PqSchemaElem, d
 				mut k := 0
 				for i in 0 .. n {
 					if valid[i] {
-						out[i] = dense[k]
+						// INT32 deltas wrap at the physical type's width.
+						out[i] = if ls.pq_type == pq_type_int32 {
+							i64(i32(dense[k]))
+						} else {
+							dense[k]
+						}
 						k++
 					}
 				}
@@ -1970,8 +1971,10 @@ fn decode_plain_i64_phys(raw []u8, count int, pq_type i32) ![]i64 {
 		mut out := []i64{len: count}
 		for i in 0 .. count {
 			nanos := binary.little_endian_u64_at(raw, i * 12)
-			day := i32(binary.little_endian_u32_at(raw, i * 12 + 8))
-			out[i] = (i64(day) - 2440588) * 86_400_000_000_000 + i64(nanos)
+			// The Julian day is unsigned in Arrow's conversion; valid days fit
+			// in 31 bits, the wider read only matters for corrupt values.
+			day := i64(binary.little_endian_u32_at(raw, i * 12 + 8))
+			out[i] = (day - 2440588) * 86_400_000_000_000 + i64(nanos)
 		}
 		return out
 	}
