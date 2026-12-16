@@ -21,6 +21,7 @@ const pq_codec_lz4_raw = i32(7)
 const pq_type_boolean = i32(0)
 const pq_type_int32 = i32(1)
 const pq_type_int64 = i32(2)
+const pq_type_int96 = i32(3)
 const pq_type_float = i32(4)
 const pq_type_double = i32(5)
 const pq_type_byte_array = i32(6)
@@ -37,6 +38,7 @@ const pq_enc_delta_binary_packed = i32(5)
 const pq_enc_delta_length_byte_array = i32(6)
 const pq_enc_delta_byte_array = i32(7)
 const pq_enc_rle_dictionary = i32(8)
+const pq_enc_byte_stream_split = i32(9)
 
 // Parquet PageType identifiers.
 const pq_page_data = i32(0)
@@ -303,11 +305,12 @@ fn series_dtype_to_pq(dtype series.DType) i32 {
 }
 
 // pq_schema_to_dtype maps Parquet physical types to Series dtypes. INT32
-// widens to i64 and FLOAT widens to f64 (both lossless).
+// widens to i64, FLOAT widens to f64 (both lossless), and INT96 is returned as
+// i64 nanoseconds since the Unix epoch (see decode_plain_i64_phys).
 fn pq_schema_to_dtype(elem PqSchemaElem) !series.DType {
 	return match elem.pq_type {
 		pq_type_boolean { series.DType.bool }
-		pq_type_int32, pq_type_int64 { series.DType.i64 }
+		pq_type_int32, pq_type_int64, pq_type_int96 { series.DType.i64 }
 		pq_type_float, pq_type_double { series.DType.f64 }
 		pq_type_byte_array { series.DType.string }
 		else {
@@ -1337,35 +1340,73 @@ fn read_pq_page_header(data []u8, start_pos int) !(PqPageHeader, int) {
 	return hdr, r.pos
 }
 
+// PqDictionary holds the typed values decoded from a DICTIONARY_PAGE and the
+// offset just past it.
+struct PqDictionary {
+mut:
+	next_offset int
+	f64_vals    []f64
+	i64_vals    []i64
+	str_vals    []string
+}
+
+// decode_pq_dictionary_page decodes the dictionary page at `doff`. A page with
+// zero entries is legal (an all-null column) and yields empty value arrays.
+fn decode_pq_dictionary_page(data []u8, footer_start int, doff int, ls PqSchemaElem, dtype series.DType, meta PqColumnMeta) !PqDictionary {
+	if doff < 4 || doff >= footer_start {
+		return error('io.from_parquet: dictionary_page_offset ${doff} out of bounds')
+	}
+	dhdr, dpayload_start := read_pq_page_header(data, doff)!
+	if dhdr.page_type != pq_page_dictionary {
+		return error('io.from_parquet: expected DICTIONARY_PAGE at offset ${doff}')
+	}
+	dlen := int(dhdr.compressed_page_size)
+	if dlen < 0 || dpayload_start + dlen > footer_start {
+		return error('io.from_parquet: compressed dictionary page exceeds bounds')
+	}
+	mut dict := PqDictionary{
+		next_offset: dpayload_start + dlen
+	}
+	dcnt := int(dhdr.num_values)
+	if dcnt > 0 {
+		dict_raw := decompress_pq_page(data[dpayload_start..dpayload_start + dlen], int(dhdr.uncompressed_page_size),
+			meta.codec)!
+		match dtype {
+			.f64 { dict.f64_vals = decode_plain_f64_phys(dict_raw, dcnt, ls.pq_type)! }
+			.i64 { dict.i64_vals = decode_plain_i64_phys(dict_raw, dcnt, ls.pq_type)! }
+			.string { dict.str_vals = decode_plain_strings(dict_raw, dcnt)! }
+			.bool { return error('io.from_parquet: dictionary page not supported for bool') }
+		}
+	}
+	return dict
+}
+
 fn decode_pq_column_chunk(data []u8, footer_start int, ls PqSchemaElem, dtype series.DType, meta PqColumnMeta) !series.Series {
 	is_optional := ls.rep_type == pq_rep_optional
 	mut dict_f64 := []f64{}
 	mut dict_i64 := []i64{}
 	mut dict_str := []string{}
+	mut dictionary_loaded := false
+	mut poff := int(meta.data_page_offset)
 
-	if meta.has_dict_offset {
-		doff := int(meta.dictionary_page_offset)
-		if doff < 4 || doff >= footer_start {
-			return error('io.from_parquet: dictionary_page_offset ${doff} out of bounds')
-		}
-		dhdr, dpayload_start := read_pq_page_header(data, doff)!
-		if dhdr.page_type != pq_page_dictionary {
-			return error('io.from_parquet: expected DICTIONARY_PAGE at offset ${doff}')
-		}
-		dlen := int(dhdr.compressed_page_size)
-		if dlen < 0 || dpayload_start + dlen > footer_start {
-			return error('io.from_parquet: compressed dictionary page exceeds bounds')
-		}
-		dcnt := int(dhdr.num_values)
-		if dcnt > 0 {
-			dict_raw := decompress_pq_page(data[dpayload_start..dpayload_start + dlen], int(dhdr.uncompressed_page_size),
-				meta.codec)!
-			match dtype {
-				.f64 { dict_f64 = decode_plain_f64_phys(dict_raw, dcnt, ls.pq_type)! }
-				.i64 { dict_i64 = decode_plain_i64_phys(dict_raw, dcnt, ls.pq_type)! }
-				.string { dict_str = decode_plain_strings(dict_raw, dcnt)! }
-				.bool { return error('io.from_parquet: dictionary page not supported for bool') }
-			}
+	if meta.has_dict_offset && meta.dictionary_page_offset > 0 {
+		d := decode_pq_dictionary_page(data, footer_start, int(meta.dictionary_page_offset),
+			ls, dtype, meta)!
+		dict_f64 = d.f64_vals
+		dict_i64 = d.i64_vals
+		dict_str = d.str_vals
+		dictionary_loaded = true
+	} else if poff >= 4 && poff < footer_start {
+		// Some writers place the dictionary page at data_page_offset without
+		// recording dictionary_page_offset (or record zero).
+		hdr, _ := read_pq_page_header(data, poff)!
+		if hdr.page_type == pq_page_dictionary {
+			d := decode_pq_dictionary_page(data, footer_start, poff, ls, dtype, meta)!
+			dict_f64 = d.f64_vals
+			dict_i64 = d.i64_vals
+			dict_str = d.str_vals
+			dictionary_loaded = true
+			poff = d.next_offset
 		}
 	}
 
@@ -1375,10 +1416,9 @@ fn decode_pq_column_chunk(data []u8, footer_start int, ls PqSchemaElem, dtype se
 	total := int(meta.num_values)
 	mut parts := []series.Series{}
 	mut consumed := 0
-	mut poff := int(meta.data_page_offset)
 	for consumed < total {
 		page, next := decode_pq_data_page(data, footer_start, poff, ls, dtype, meta,
-			is_optional, dict_f64, dict_i64, dict_str)!
+			is_optional, dictionary_loaded, dict_f64, dict_i64, dict_str)!
 		// Empty data pages are legal (parquet-testing
 		// empty_data_pages_v1.parquet starts with them); progress is
 		// guaranteed by the offset advancing past each page header.
@@ -1460,7 +1500,7 @@ fn concat_pq_series(parts []series.Series, name string, dtype series.DType) !ser
 
 // decode_pq_data_page decodes the single data page at `poff` and returns its
 // values plus the offset just past the page payload.
-fn decode_pq_data_page(data []u8, footer_start int, poff int, ls PqSchemaElem, dtype series.DType, meta PqColumnMeta, is_optional bool, dict_f64 []f64, dict_i64 []i64, dict_str []string) !(series.Series, int) {
+fn decode_pq_data_page(data []u8, footer_start int, poff int, ls PqSchemaElem, dtype series.DType, meta PqColumnMeta, is_optional bool, has_dictionary bool, dict_f64 []f64, dict_i64 []i64, dict_str []string) !(series.Series, int) {
 	if poff < 4 || poff >= footer_start {
 		return error('io.from_parquet: data_page_offset ${poff} out of bounds')
 	}
@@ -1563,11 +1603,12 @@ fn decode_pq_data_page(data []u8, footer_start int, poff int, ls PqSchemaElem, d
 		&& phdr.encoding != 2 && !(phdr.encoding == pq_enc_rle && dtype == .bool)
 		&& !(phdr.encoding == pq_enc_delta_binary_packed && dtype == .i64)
 		&& !((phdr.encoding == pq_enc_delta_length_byte_array
-			|| phdr.encoding == pq_enc_delta_byte_array) && dtype == .string) {
+			|| phdr.encoding == pq_enc_delta_byte_array) && dtype == .string)
+		&& !(phdr.encoding == pq_enc_byte_stream_split && (dtype == .i64 || dtype == .f64)) {
 		return error('io.from_parquet: unsupported Parquet value encoding id=${phdr.encoding}')
 	}
 	use_dict := phdr.encoding == pq_enc_rle_dictionary || phdr.encoding == 2
-	if use_dict && !meta.has_dict_offset {
+	if use_dict && !has_dictionary {
 		return error('io.from_parquet: RLE_DICTIONARY page missing dictionary_page_offset')
 	}
 
@@ -1583,7 +1624,18 @@ fn decode_pq_data_page(data []u8, footer_start int, poff int, ls PqSchemaElem, d
 	match dtype {
 		.f64 {
 			mut out := []f64{len: n}
-			if use_dict {
+			if phdr.encoding == pq_enc_byte_stream_split {
+				nbytes := if ls.pq_type == pq_type_float { 4 } else { 8 }
+				dense_bytes := decode_byte_stream_split(val_bytes, non_null_count, nbytes)!
+				dense := decode_plain_f64_phys(dense_bytes, non_null_count, ls.pq_type)!
+				mut k := 0
+				for i in 0 .. n {
+					if valid[i] {
+						out[i] = dense[k]
+						k++
+					}
+				}
+			} else if use_dict {
 				mut k := 0
 				for i in 0 .. n {
 					if valid[i] {
@@ -1610,7 +1662,18 @@ fn decode_pq_data_page(data []u8, footer_start int, poff int, ls PqSchemaElem, d
 		}
 		.i64 {
 			mut out := []i64{len: n}
-			if phdr.encoding == pq_enc_delta_binary_packed {
+			if phdr.encoding == pq_enc_byte_stream_split {
+				nbytes := if ls.pq_type == pq_type_int32 { 4 } else { 8 }
+				dense_bytes := decode_byte_stream_split(val_bytes, non_null_count, nbytes)!
+				dense := decode_plain_i64_phys(dense_bytes, non_null_count, ls.pq_type)!
+				mut k := 0
+				for i in 0 .. n {
+					if valid[i] {
+						out[i] = dense[k]
+						k++
+					}
+				}
+			} else if phdr.encoding == pq_enc_delta_binary_packed {
 				mut r := PqByteReader{
 					data: val_bytes
 				}
@@ -1718,6 +1781,21 @@ fn decode_pq_data_page(data []u8, footer_start int, poff int, ls PqSchemaElem, d
 	}
 }
 
+// decode_byte_stream_split de-interleaves the `nbytes` byte streams of the
+// BYTE_STREAM_SPLIT encoding back into `count` little-endian values.
+fn decode_byte_stream_split(raw []u8, count int, nbytes int) ![]u8 {
+	if count < 0 || nbytes <= 0 || raw.len < count * nbytes {
+		return error('io.from_parquet: truncated BYTE_STREAM_SPLIT payload (${raw.len} < ${count * nbytes})')
+	}
+	mut out := []u8{len: count * nbytes}
+	for b in 0 .. nbytes {
+		for i in 0 .. count {
+			out[i * nbytes + b] = raw[b * count + i]
+		}
+	}
+	return out
+}
+
 // decode_rle_booleans decodes an RLE-encoded BOOLEAN values section. Unlike
 // levels, the values section is prefixed with its 4-byte encoded length.
 fn decode_rle_booleans(raw []u8, count int) ![]bool {
@@ -1748,6 +1826,21 @@ fn decode_plain_i64_phys(raw []u8, count int, pq_type i32) ![]i64 {
 		mut out := []i64{len: count}
 		for i in 0 .. count {
 			out[i] = i64(i32(binary.little_endian_u32_at(raw, i * 4)))
+		}
+		return out
+	}
+	if pq_type == pq_type_int96 {
+		// INT96 is the deprecated timestamp representation: 8 bytes of
+		// nanoseconds within the Julian day followed by the 4-byte Julian day.
+		// Convert to i64 nanoseconds since the Unix epoch (JD 2440588).
+		if raw.len < count * 12 {
+			return error('io.from_parquet: truncated PLAIN INT96 payload (${raw.len} < ${count * 12})')
+		}
+		mut out := []i64{len: count}
+		for i in 0 .. count {
+			nanos := binary.little_endian_u64_at(raw, i * 12)
+			day := i32(binary.little_endian_u32_at(raw, i * 12 + 8))
+			out[i] = (i64(day) - 2440588) * 86_400_000_000_000 + i64(nanos)
 		}
 		return out
 	}

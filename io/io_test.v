@@ -367,3 +367,44 @@ fn test_parquet_reads_delta_byte_array() {
 		}
 	}
 }
+
+fn test_parquet_reads_int96_timestamps() {
+	// INT96 (deprecated) timestamps are exposed as i64 nanoseconds since the
+	// Unix epoch; the third value is before 1970.
+	raw := $embed_file('testdata/golden_int96_timestamp.parquet')
+	df := from_parquet(raw.to_bytes())!
+	assert df.height() == 3
+	ts := df.column('ts')!
+	assert ts.dtype == .i64
+	assert ts.get_i64(0)! == 0
+	assert ts.get_i64(1)! == 1_577_836_800_123_456_789
+	assert ts.get_i64(2)! == -2_208_988_800_000_000_000
+}
+
+fn test_parquet_reads_byte_stream_split() {
+	raw := $embed_file('testdata/golden_byte_stream_split.parquet')
+	df := from_parquet(raw.to_bytes())!
+	assert df.height() == 5
+	f64c := df.column('f64')!
+	assert f64c.get_f64(0)! == 1.5
+	assert f64c.get_f64(1)! == -0.25
+	assert f64c.get_f64(2)! == 3.0
+	assert f64c.is_null(3)
+	assert f64c.get_f64(4)! == 1e300
+	f32c := df.column('f32')!
+	assert f32c.get_f64(0)! == 1.5
+	assert f32c.get_f64(1)! == -0.25
+	assert f32c.get_f64(2)! == 3.0
+	assert f32c.is_null(3)
+	assert f32c.get_f64(4)! == 2.0
+	i64c := df.column('i64')!
+	assert i64c.get_i64(0)! == 1
+	assert i64c.get_i64(1)! == -2
+	assert i64c.get_i64(2)! == 3
+	assert i64c.is_null(3)
+	assert i64c.get_i64(4)! == 4000000000
+	i32c := df.column('i32')!
+	assert i32c.get_i64(1)! == -2
+	assert i32c.is_null(3)
+	assert i32c.get_i64(4)! == 2147483647
+}

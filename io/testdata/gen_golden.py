@@ -21,7 +21,9 @@ golden_v2_all_null.parquet (an all-null column whose compressed V2 values
 section is empty), golden_delta_binary_packed.parquet (INT32/INT64 with
 DELTA_BINARY_PACKED across several blocks and one null), and
 golden_delta_byte_array.parquet (the same string column written with
-DELTA_BYTE_ARRAY and DELTA_LENGTH_BYTE_ARRAY).
+DELTA_BYTE_ARRAY and DELTA_LENGTH_BYTE_ARRAY), golden_int96_timestamp.parquet
+(deprecated INT96 timestamps, read back as i64 nanoseconds), and
+golden_byte_stream_split.parquet (BYTE_STREAM_SPLIT over f64/f32/i64/i32).
 
 The V tests in ../io_test.v assert vdl reads these byte-exactly. The
 reverse direction (vdl writes, PyArrow reads) was verified manually with
@@ -167,6 +169,46 @@ def main():
         column_encoding={
             "dba": "DELTA_BYTE_ARRAY",
             "dlba": "DELTA_LENGTH_BYTE_ARRAY",
+        },
+        write_statistics=False,
+    )
+    # INT96 is the deprecated timestamp representation; vdl returns its
+    # columns as i64 nanoseconds since the Unix epoch.
+    int96 = pa.table(
+        {
+            "ts": pa.array(
+                [0, 1577836800123456789, -2208988800000000000],
+                pa.timestamp("ns"),
+            ),
+        }
+    )
+    pq.write_table(
+        int96,
+        os.path.join(OUT, "golden_int96_timestamp.parquet"),
+        use_deprecated_int96_timestamps=True,
+        compression=None,
+        use_dictionary=False,
+        write_statistics=False,
+    )
+    # BYTE_STREAM_SPLIT for every numeric physical type vdl maps.
+    bss = pa.table(
+        {
+            "f64": pa.array([1.5, -0.25, 3.0, None, 1e300], pa.float64()),
+            "f32": pa.array([1.5, -0.25, 3.0, None, 2.0], pa.float32()),
+            "i64": pa.array([1, -2, 3, None, 4000000000], pa.int64()),
+            "i32": pa.array([1, -2, 3, None, 2147483647], pa.int32()),
+        }
+    )
+    pq.write_table(
+        bss,
+        os.path.join(OUT, "golden_byte_stream_split.parquet"),
+        compression="zstd",
+        use_dictionary=False,
+        column_encoding={
+            "f64": "BYTE_STREAM_SPLIT",
+            "f32": "BYTE_STREAM_SPLIT",
+            "i64": "BYTE_STREAM_SPLIT",
+            "i32": "BYTE_STREAM_SPLIT",
         },
         write_statistics=False,
     )
