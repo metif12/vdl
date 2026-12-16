@@ -14,12 +14,12 @@ bytes and Apache Thrift `TCompactProtocol` metadata.
 | Physical & logical types | `BOOLEAN (0)`, `INT32 (1)` widened to `i64`, `INT64 (2)`, `INT96 (3)` as `i64` nanoseconds since the Unix epoch, `FLOAT (4)` widened to `f64`, `DOUBLE (5)`, `BYTE_ARRAY (6)` with `ConvertedType::UTF8 (0)` |
 | Value encodings | `PLAIN (0)`, `PLAIN_DICTIONARY (2)`, `RLE_DICTIONARY (8)` (with `DICTIONARY_PAGE`), `RLE (3)` hybrid definition levels and boolean values, `DELTA_BINARY_PACKED (5)`, `DELTA_LENGTH_BYTE_ARRAY (6)`, `DELTA_BYTE_ARRAY (7)`, `BYTE_STREAM_SPLIT (9)` |
 | Pages | Reader: Data Page V1 and V2 (V2 level sections are uncompressed and length-prefixed by the header; only the values section honours `is_compressed`); **all** data pages of a column chunk are consumed (empty pages are legal and skipped). Writer: Data Page V1 |
-| Compression codecs | Reader: `UNCOMPRESSED (0)`, `SNAPPY (1)` via `vlib/compress/snappy`, `GZIP (2)` via `vlib/compress/gzip`, `ZSTD (6)` via `vlib/compress/zstd`, `LZ4_RAW (7)` via the built-in block decoder. Writer: `UNCOMPRESSED`, `SNAPPY`, `ZSTD` |
+| Compression codecs | Reader: `UNCOMPRESSED (0)`, `SNAPPY (1)` via `vlib/compress/snappy`, `GZIP (2)` via `vlib/compress/gzip`, `LZ4 (5)` via the compatibility decoder (Hadoop block framing, LZ4 frame format, or bare blocks), `ZSTD (6)` via `vlib/compress/zstd`, `LZ4_RAW (7)` via the built-in block decoder. Writer: `UNCOMPRESSED`, `SNAPPY`, `ZSTD` |
 
 Interoperability is locked in by PyArrow-written golden files in
 `io/testdata/` (plain, snappy+dictionary, multi-page, INT32/FLOAT, and Data
 Page V2 across snappy/gzip/lz4_raw) and was measured against the
-apache/parquet-testing corpus: 46 of its 77 `data/` files read successfully
+apache/parquet-testing corpus: 49 of its 77 `data/` files read successfully
 (row and null counts matching PyArrow, except `empty_data_pages_v1/v2`
 where PyArrow returns 0 rows although the files hold 3 values across legal
 empty pages; values verified exactly on the goldens and spot-checked
@@ -33,7 +33,7 @@ partial or mis-decoded).
 - `FIXED_LEN_BYTE_ARRAY`
 - Value encodings other than PLAIN/dictionary/RLE-boolean/DELTA/BYTE_STREAM_SPLIT
   (`ALP`, ...)
-- Compression codecs `LZ4` (deprecated Hadoop framing), `BROTLI`, `LZO`
+- Compression codecs `BROTLI`, `LZO`
 - Column-level encryption or bloom filters
 - `DECIMAL` logical type is **not** scaled: values come back as the raw
   physical representation (unscaled integer for INT32/INT64, raw bytes as

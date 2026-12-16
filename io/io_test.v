@@ -408,3 +408,71 @@ fn test_parquet_reads_byte_stream_split() {
 	assert i32c.is_null(3)
 	assert i32c.get_i64(4)! == 2147483647
 }
+
+fn be32(v u32) []u8 {
+	return [u8(v >> 24), u8(v >> 16), u8(v >> 8), u8(v)]
+}
+
+fn le32(v u32) []u8 {
+	return [u8(v), u8(v >> 8), u8(v >> 16), u8(v >> 24)]
+}
+
+// lz4_literals builds a single LZ4 sequence holding only literals.
+fn lz4_literals(payload []u8) []u8 {
+	mut out := []u8{}
+	if payload.len < 15 {
+		out << u8(payload.len << 4)
+	} else {
+		out << u8(0xf0)
+		mut rem := payload.len - 15
+		for rem >= 255 {
+			out << u8(255)
+			rem -= 255
+		}
+		out << u8(rem)
+	}
+	out << payload
+	return out
+}
+
+fn test_lz4_raw_block_with_overlapping_match() {
+	// token 0x51: 5 literals, then a 5-byte match at offset 5 that overlaps
+	// the literals it is copying.
+	block := [u8(0x51), `h`, `e`, `l`, `l`, `o`, 0x05, 0x00]
+	assert lz4_raw_decompress(block, 10)!.bytestr() == 'hellohello'
+	if _ := lz4_raw_decompress([u8(0x51), `h`, `e`], 10) {
+		assert false, 'truncated LZ4 block must be rejected'
+	}
+}
+
+fn test_lz4_hadoop_framing() {
+	payload := 'hadoop framed payload'.bytes()
+	block := lz4_literals(payload)
+	mut framed := be32(u32(payload.len))
+	framed << be32(u32(block.len))
+	framed << block
+	got := lz4_hadoop_decompress(framed, payload.len)!
+	assert got.bytestr() == payload.bytestr()
+}
+
+fn test_lz4_frame_format() {
+	payload := 'frame payload'.bytes()
+	block := lz4_literals(payload)
+	// FLG: version 1, block independence; BD: max block size; HC skipped.
+	mut framed := [u8(0x04), 0x22, 0x4D, 0x18, 0x60, 0x40, 0x00]
+	// Compressed block, then the end mark.
+	framed << le32(u32(block.len))
+	framed << block
+	framed << le32(0)
+	got := lz4_frame_decompress(framed, payload.len)!
+	assert got.bytestr() == payload.bytestr()
+}
+
+fn test_lz4_codec_dispatch_prefers_raw_for_bare_blocks() {
+	// A bare block whose leading bytes cannot be a Hadoop header falls back
+	// to raw decoding (the non_hadoop_lz4_compressed.parquet layout).
+	payload := 'abcd'.bytes()
+	block := lz4_literals(payload)
+	got := lz4_decompress_compat(block, payload.len)!
+	assert got.bytestr() == payload.bytestr()
+}

@@ -14,6 +14,7 @@ const parquet_magic = 'PAR1'.bytes()
 const pq_codec_uncompressed = i32(0)
 const pq_codec_snappy = i32(1)
 const pq_codec_gzip = i32(2)
+const pq_codec_lz4 = i32(5)
 const pq_codec_zstd = i32(6)
 const pq_codec_lz4_raw = i32(7)
 
@@ -340,6 +341,7 @@ fn decompress_pq_page(compressed []u8, uncompressed_size int, codec i32) ![]u8 {
 		pq_codec_uncompressed { compressed }
 		pq_codec_snappy { snappy.decompress(compressed)! }
 		pq_codec_gzip { gzip.decompress(compressed)! }
+		pq_codec_lz4 { lz4_decompress_compat(compressed, uncompressed_size)! }
 		pq_codec_lz4_raw { lz4_raw_decompress(compressed, uncompressed_size)! }
 		pq_codec_zstd { zstd.decompress(compressed)! }
 		else { return error('io.from_parquet: unsupported Parquet codec id=${codec}') }
@@ -350,11 +352,14 @@ fn decompress_pq_page(compressed []u8, uncompressed_size int, codec i32) ![]u8 {
 	return out
 }
 
-// lz4_raw_decompress decodes one LZ4 block (the raw block format behind
-// Parquet's LZ4_RAW codec). `expected` is the header's uncompressed size and
-// bounds every literal and match copy.
-fn lz4_raw_decompress(src []u8, expected int) ![]u8 {
-	mut out := []u8{cap: expected}
+// lz4_block_decode decodes one LZ4 block. `limit` bounds every literal and
+// match copy so a crafted block cannot expand past the caller's budget; the
+// decoded length may be smaller (a frame block has no per-block size field).
+fn lz4_block_decode(src []u8, limit int) ![]u8 {
+	if limit < 0 {
+		return error('io.from_parquet: negative LZ4 output limit')
+	}
+	mut out := []u8{cap: limit}
 	mut pos := 0
 	for pos < src.len {
 		token := src[pos]
@@ -375,7 +380,7 @@ fn lz4_raw_decompress(src []u8, expected int) ![]u8 {
 		if pos + lit_len > src.len {
 			return error('io.from_parquet: truncated LZ4 literals')
 		}
-		if out.len + lit_len > expected {
+		if out.len + lit_len > limit {
 			return error('io.from_parquet: LZ4 literals exceed declared page size')
 		}
 		out << src[pos..pos + lit_len]
@@ -405,13 +410,139 @@ fn lz4_raw_decompress(src []u8, expected int) ![]u8 {
 				more = b == 255
 			}
 		}
-		if out.len + match_len > expected {
+		if out.len + match_len > limit {
 			return error('io.from_parquet: LZ4 match exceeds declared page size')
 		}
 		start := out.len - offset
 		for i in 0 .. match_len {
 			// Overlapping matches read bytes appended earlier in this loop.
 			out << out[start + i]
+		}
+	}
+	return out
+}
+
+// lz4_raw_decompress decodes one LZ4 block (the raw block format behind
+// Parquet's LZ4_RAW codec). `expected` is the header's uncompressed size.
+fn lz4_raw_decompress(src []u8, expected int) ![]u8 {
+	out := lz4_block_decode(src, expected)!
+	if out.len != expected {
+		return error('io.from_parquet: LZ4 decompressed ${out.len} bytes, header declares ${expected}')
+	}
+	return out
+}
+
+// big_endian_u32_at reads a big-endian u32 without depending on vlib helpers.
+fn big_endian_u32_at(src []u8, pos int) u32 {
+	return u32(src[pos]) << 24 | u32(src[pos + 1]) << 16 | u32(src[pos + 2]) << 8 | u32(src[pos + 3])
+}
+
+// lz4_decompress_compat decodes the three framings historically written under
+// Parquet's LZ4 codec: the LZ4 frame format, Hadoop's block framing, and bare
+// LZ4 blocks (some parquet-cpp releases wrote those with codec id 5).
+fn lz4_decompress_compat(src []u8, expected int) ![]u8 {
+	if src.len >= 4 && src[0] == 0x04 && src[1] == 0x22 && src[2] == 0x4D && src[3] == 0x18 {
+		return lz4_frame_decompress(src, expected)
+	}
+	if src.len >= 8 {
+		// Hadoop framing starts with the block's original size, which can
+		// never exceed the page size, followed by the compressed size.
+		orig := int(big_endian_u32_at(src, 0))
+		comp := int(big_endian_u32_at(src, 4))
+		if orig > 0 && orig <= expected && comp > 0 && comp <= src.len - 8 {
+			return lz4_hadoop_decompress(src, expected)
+		}
+	}
+	return lz4_raw_decompress(src, expected)
+}
+
+// lz4_frame_decompress decodes the LZ4 frame format (magic 0x184D2204).
+// Checksums are skipped: they validate integrity, not the decoded bytes.
+fn lz4_frame_decompress(src []u8, expected int) ![]u8 {
+	if src.len < 7 {
+		return error('io.from_parquet: truncated LZ4 frame header')
+	}
+	mut pos := 4
+	flg := src[pos]
+	pos++
+	pos++ // BD byte (block size limits; the page size bounds us instead)
+	if (flg >> 6) != 1 {
+		return error('io.from_parquet: unsupported LZ4 frame version')
+	}
+	if (flg & 0x08) != 0 {
+		pos += 8 // content size
+	}
+	if (flg & 0x01) != 0 {
+		pos += 4 // dictionary id
+	}
+	pos++ // header checksum
+	block_checksum := (flg & 0x10) != 0
+	content_checksum := (flg & 0x04) != 0
+	mut out := []u8{cap: expected}
+	for {
+		if pos + 4 > src.len {
+			return error('io.from_parquet: truncated LZ4 frame block header')
+		}
+		size_raw := binary.little_endian_u32_at(src, pos)
+		pos += 4
+		if size_raw == 0 {
+			break
+		}
+		uncompressed := (size_raw & 0x80000000) != 0
+		size := int(size_raw & 0x7fffffff)
+		if pos + size > src.len {
+			return error('io.from_parquet: LZ4 frame block exceeds input')
+		}
+		if uncompressed {
+			if out.len + size > expected {
+				return error('io.from_parquet: LZ4 frame exceeds declared page size')
+			}
+			out << src[pos..pos + size]
+		} else {
+			out << lz4_block_decode(src[pos..pos + size], expected - out.len)!
+		}
+		pos += size
+		if block_checksum {
+			pos += 4
+		}
+	}
+	if content_checksum {
+		pos += 4
+	}
+	if out.len != expected {
+		return error('io.from_parquet: LZ4 frame decompressed ${out.len} bytes, header declares ${expected}')
+	}
+	return out
+}
+
+// lz4_hadoop_decompress decodes Hadoop's LZ4 block framing:
+// <4-byte BE original length> then <4-byte BE compressed length><block> repeats.
+fn lz4_hadoop_decompress(src []u8, expected int) ![]u8 {
+	mut out := []u8{cap: expected}
+	mut pos := 0
+	for pos + 4 <= src.len {
+		orig := int(big_endian_u32_at(src, pos))
+		pos += 4
+		if orig <= 0 {
+			break
+		}
+		mut produced := 0
+		for produced < orig {
+			if pos + 4 > src.len {
+				return error('io.from_parquet: truncated Hadoop LZ4 block header')
+			}
+			comp := int(big_endian_u32_at(src, pos))
+			pos += 4
+			if comp <= 0 || pos + comp > src.len {
+				return error('io.from_parquet: invalid Hadoop LZ4 block length ${comp}')
+			}
+			block := lz4_block_decode(src[pos..pos + comp], orig - produced)!
+			if block.len == 0 {
+				return error('io.from_parquet: Hadoop LZ4 block produced no output')
+			}
+			out << block
+			produced += block.len
+			pos += comp
 		}
 	}
 	if out.len != expected {
