@@ -390,11 +390,13 @@ fn decompress_pq_page(compressed []u8, uncompressed_size int, codec i32) ![]u8 {
 // lz4_block_decode decodes one LZ4 block. `limit` bounds every literal and
 // match copy so a crafted block cannot expand past the caller's budget; the
 // decoded length may be smaller (a frame block has no per-block size field).
-fn lz4_block_decode(src []u8, limit int) ![]u8 {
+// lz4_block_decode_into decodes one LZ4 block, appending to `out`. Matches may
+// reach into bytes already present in `out` (needed for linked frame blocks),
+// and `limit` bounds the total output length.
+fn lz4_block_decode_into(src []u8, mut out []u8, limit int) ! {
 	if limit < 0 {
 		return error('io.from_parquet: negative LZ4 output limit')
 	}
-	mut out := []u8{cap: limit}
 	mut pos := 0
 	for pos < src.len {
 		token := src[pos]
@@ -454,6 +456,12 @@ fn lz4_block_decode(src []u8, limit int) ![]u8 {
 			out << out[start + i]
 		}
 	}
+}
+
+// lz4_block_decode decodes one independent LZ4 block.
+fn lz4_block_decode(src []u8, limit int) ![]u8 {
+	mut out := []u8{cap: limit}
+	lz4_block_decode_into(src, mut out, limit)!
 	return out
 }
 
@@ -513,6 +521,8 @@ fn lz4_frame_decompress(src []u8, expected int) ![]u8 {
 	pos++ // header checksum
 	block_checksum := (flg & 0x10) != 0
 	content_checksum := (flg & 0x04) != 0
+	// Linked blocks (FLG bit 5 clear) may reference earlier blocks' output.
+	block_independent := (flg & 0x20) != 0
 	mut out := []u8{cap: expected}
 	for {
 		if pos + 4 > src.len {
@@ -533,8 +543,11 @@ fn lz4_frame_decompress(src []u8, expected int) ![]u8 {
 				return error('io.from_parquet: LZ4 frame exceeds declared page size')
 			}
 			out << src[pos..pos + size]
+		} else if block_independent {
+			block_out := lz4_block_decode(src[pos..pos + size], expected - out.len)!
+			out << block_out
 		} else {
-			out << lz4_block_decode(src[pos..pos + size], expected - out.len)!
+			lz4_block_decode_into(src[pos..pos + size], mut out, expected)!
 		}
 		pos += size
 		if block_checksum {

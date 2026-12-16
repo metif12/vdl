@@ -493,6 +493,32 @@ fn test_lz4_frame_format() {
 	assert lz4_decompress_compat(framed2, payload.len)!.bytestr() == payload.bytestr()
 }
 
+fn test_lz4_frame_linked_blocks() {
+	// FLG 0x40: version 1, linked blocks (bit 5 clear). The second block's
+	// match reaches into the first block's output.
+	mut framed := [u8(0x04), 0x22, 0x4D, 0x18, 0x40, 0x40, 0x00]
+	block1 := lz4_literals('abcd'.bytes())
+	framed << le32(u32(block1.len))
+	framed << block1
+	// token 0x10: one literal, then a 4-byte match at offset 2.
+	block2 := [u8(0x10), `x`, 0x02, 0x00]
+	framed << le32(u32(block2.len))
+	framed << block2
+	framed << le32(0)
+	assert lz4_frame_decompress(framed, 9)!.bytestr() == 'abcdxdxdx'
+
+	// The same second block must be rejected when blocks are independent.
+	mut independent := [u8(0x04), 0x22, 0x4D, 0x18, 0x60, 0x40, 0x00]
+	independent << le32(u32(block1.len))
+	independent << block1
+	independent << le32(u32(block2.len))
+	independent << block2
+	independent << le32(0)
+	if _ := lz4_frame_decompress(independent, 9) {
+		assert false, 'an independent-block match across blocks must be rejected'
+	}
+}
+
 fn test_flba_rejects_invalid_type_length() {
 	if _ := decode_plain_string_phys([u8(1), 2, 3, 4], 1, pq_type_fixed_len_byte_array, 0) {
 		assert false, 'zero FLBA type_length must be rejected'
