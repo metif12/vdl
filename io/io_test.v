@@ -1,5 +1,6 @@
 module io
 
+import compress.gzip
 import math
 import os
 import vdl.frame
@@ -557,6 +558,79 @@ fn test_int96_rejects_truncated_payload() {
 	// One INT96 value needs 12 bytes.
 	if _ := decode_plain_i64_phys([u8(0), 1, 2], 1, pq_type_int96) {
 		assert false, 'a truncated INT96 payload must be rejected'
+	}
+}
+
+fn test_data_page_rejects_invalid_num_values() {
+	// A negative count used to panic while sizing arrays; a count larger
+	// than the chunk's remaining values is equally invalid.
+	for n in [i32(-1), 5] {
+		mut data := [u8(0), 0, 0, 0]
+		data << encode_pq_data_page_header(0, 0, n, pq_enc_plain)
+		meta := PqColumnMeta{
+			pq_type:    pq_type_int64
+			codec:      pq_codec_uncompressed
+			num_values: 4
+		}
+		ls := PqSchemaElem{
+			name:     'x'
+			has_type: true
+			pq_type:  pq_type_int64
+			has_rep:  true
+			rep_type: pq_rep_required
+		}
+		_, _ := decode_pq_data_page(data, data.len, 4, ls, .i64, meta, false, 4, false,
+			[]f64{}, []i64{}, []string{}) or {
+			assert err.msg().contains('page declares')
+			continue
+		}
+		assert false, 'num_values=${n} must be rejected'
+	}
+}
+
+fn test_gzip_decompression_is_bounded() {
+	payload := []u8{len: 1_000_000, init: u8(7)}
+	compressed := gzip.compress(payload)!
+	if _ := gzip_decompress_bounded(compressed, 10) {
+		assert false, 'gzip output beyond the declared page size must be rejected'
+	}
+	full := gzip_decompress_bounded(compressed, payload.len)!
+	assert full.len == payload.len
+}
+
+fn test_delta_binary_packed_rejects_oversized_block() {
+	// A block larger than the sanity cap must not size allocations.
+	mut data := []u8{}
+	append_uvarint_to(mut data, u32(1_048_704))
+	data << u8(4)
+	data << u8(1)
+	data << u8(0)
+	mut r := PqByteReader{
+		data: data
+	}
+	if _ := decode_delta_binary_packed(mut r, 1) {
+		assert false, 'an oversized DELTA block must be rejected'
+	}
+}
+
+fn test_delta_length_rejects_overflowing_length() {
+	// Header: block 128, 4 miniblocks, 1 value, first = i64 max. The length
+	// then overflows a naive r.pos + ln check.
+	data := [u8(0x80), 0x01, 0x04, 0x01, 0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0x01]
+	if _ := decode_delta_length_byte_array(data, 1) {
+		assert false, 'an overflowing DELTA_LENGTH length must be rejected'
+	}
+}
+
+fn test_lz4_hadoop_rejects_block_beyond_limit() {
+	payload := 'xxxxxxxxxxxxxxxx'.bytes()
+	block := lz4_literals(payload)
+	mut framed := be32(u32(payload.len))
+	framed << be32(u32(block.len))
+	framed << block
+	if _ := lz4_hadoop_decompress(framed, 4) {
+		assert false, 'a Hadoop LZ4 block beyond the declared size must be rejected'
 	}
 }
 

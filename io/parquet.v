@@ -331,6 +331,38 @@ fn compress_pq_page(raw []u8, codec ParquetCompression) ![]u8 {
 	}
 }
 
+// GzipCollector bounds gzip inflation to the page's declared size.
+struct GzipCollector {
+	limit int
+mut:
+	out     []u8
+	aborted bool
+}
+
+fn collect_gzip_chunk(chunk []u8, userdata voidptr) int {
+	mut collector := unsafe { &GzipCollector(userdata) }
+	if collector.out.len + chunk.len > collector.limit {
+		collector.aborted = true
+		return 0 // abort: the page would exceed its declared size
+	}
+	collector.out << chunk
+	return chunk.len
+}
+
+// gzip_decompress_bounded inflates a gzip stream but aborts as soon as the
+// output would exceed `limit`, so a small crafted member cannot allocate an
+// arbitrary amount before the declared page size is checked.
+fn gzip_decompress_bounded(compressed []u8, limit int) ![]u8 {
+	mut collector := GzipCollector{
+		limit: limit
+	}
+	gzip.decompress_with_callback(compressed, collect_gzip_chunk, &collector)!
+	if collector.aborted {
+		return error('io.from_parquet: GZIP output exceeds declared page size ${limit}')
+	}
+	return collector.out
+}
+
 fn decompress_pq_page(compressed []u8, uncompressed_size int, codec i32) ![]u8 {
 	if uncompressed_size < 0 {
 		return error('io.from_parquet: negative uncompressed_page_size ${uncompressed_size}')
@@ -343,7 +375,7 @@ fn decompress_pq_page(compressed []u8, uncompressed_size int, codec i32) ![]u8 {
 	out := match codec {
 		pq_codec_uncompressed { compressed }
 		pq_codec_snappy { snappy.decompress(compressed)! }
-		pq_codec_gzip { gzip.decompress(compressed)! }
+		pq_codec_gzip { gzip_decompress_bounded(compressed, uncompressed_size)! }
 		pq_codec_lz4 { lz4_decompress_compat(compressed, uncompressed_size)! }
 		pq_codec_lz4_raw { lz4_raw_decompress(compressed, uncompressed_size)! }
 		pq_codec_zstd { zstd.decompress(compressed)! }
@@ -528,6 +560,9 @@ fn lz4_hadoop_decompress(src []u8, expected int) ![]u8 {
 		pos += 4
 		if orig <= 0 {
 			break
+		}
+		if out.len + orig > expected {
+			return error('io.from_parquet: Hadoop LZ4 block exceeds declared page size')
 		}
 		mut produced := 0
 		for produced < orig {
@@ -794,6 +829,12 @@ fn decode_delta_binary_packed(mut r PqByteReader, count int) ![]i64 {
 	if block_size <= 0 || mini_per_block <= 0 || block_size % mini_per_block != 0 {
 		return error('io.from_parquet: invalid DELTA_BINARY_PACKED header (block=${block_size}, miniblocks=${mini_per_block})')
 	}
+	// The spec requires a multiple of 128 values per block and a multiple of
+	// 32 per miniblock. The upper bound keeps a crafted header from sizing
+	// massive allocations or loop counts; real writers use 128..4096.
+	if block_size % 128 != 0 || block_size > 1_048_576 || (block_size / mini_per_block) % 32 != 0 {
+		return error('io.from_parquet: unsupported DELTA_BINARY_PACKED layout (block=${block_size}, miniblocks=${mini_per_block})')
+	}
 	if total != count {
 		return error('io.from_parquet: DELTA_BINARY_PACKED declares ${total} values, expected ${count}')
 	}
@@ -859,7 +900,9 @@ fn decode_delta_length_byte_array(raw []u8, count int) ![]string {
 	mut out := []string{cap: count}
 	for l in lens {
 		ln := int(l)
-		if ln < 0 || r.pos + ln > r.data.len {
+		// Compare against the remaining length so `r.pos + ln` cannot
+		// overflow for a crafted i64 length.
+		if ln < 0 || ln > r.data.len - r.pos {
 			return error('io.from_parquet: DELTA_LENGTH_BYTE_ARRAY length ${ln} exceeds payload')
 		}
 		out << r.data[r.pos..r.pos + ln].bytestr()
@@ -1555,7 +1598,7 @@ fn decode_pq_column_chunk(data []u8, footer_start int, ls PqSchemaElem, dtype se
 	mut consumed := 0
 	for consumed < total {
 		page, next := decode_pq_data_page(data, footer_start, poff, ls, dtype, meta,
-			is_optional, dictionary_loaded, dict_f64, dict_i64, dict_str)!
+			is_optional, total - consumed, dictionary_loaded, dict_f64, dict_i64, dict_str)!
 		// Empty data pages are legal (parquet-testing
 		// empty_data_pages_v1.parquet starts with them); progress is
 		// guaranteed by the offset advancing past each page header.
@@ -1637,7 +1680,7 @@ fn concat_pq_series(parts []series.Series, name string, dtype series.DType) !ser
 
 // decode_pq_data_page decodes the single data page at `poff` and returns its
 // values plus the offset just past the page payload.
-fn decode_pq_data_page(data []u8, footer_start int, poff int, ls PqSchemaElem, dtype series.DType, meta PqColumnMeta, is_optional bool, has_dictionary bool, dict_f64 []f64, dict_i64 []i64, dict_str []string) !(series.Series, int) {
+fn decode_pq_data_page(data []u8, footer_start int, poff int, ls PqSchemaElem, dtype series.DType, meta PqColumnMeta, is_optional bool, remaining int, has_dictionary bool, dict_f64 []f64, dict_i64 []i64, dict_str []string) !(series.Series, int) {
 	if poff < 4 || poff >= footer_start {
 		return error('io.from_parquet: data_page_offset ${poff} out of bounds')
 	}
@@ -1649,7 +1692,12 @@ fn decode_pq_data_page(data []u8, footer_start int, poff int, ls PqSchemaElem, d
 	if plen < 0 || payload_start + plen > footer_start {
 		return error('io.from_parquet: compressed data page exceeds bounds')
 	}
-	mut n := 0
+	n := int(phdr.num_values)
+	// A page cannot hold more values than the chunk still declares, and a
+	// negative count would panic on the arrays sized from it below.
+	if n < 0 || n > remaining {
+		return error('io.from_parquet: page declares ${n} values, chunk has ${remaining} remaining')
+	}
 	mut valid := []bool{}
 	mut non_null_count := 0
 	mut val_bytes := []u8{}
@@ -1658,7 +1706,6 @@ fn decode_pq_data_page(data []u8, footer_start int, poff int, ls PqSchemaElem, d
 	// and the level sections carry no length prefix: their sizes come from
 	// the page header.
 	if phdr.is_v2 {
-		n = int(phdr.num_values)
 		rep_len := int(phdr.rep_levels_byte_len)
 		def_len := int(phdr.def_levels_byte_len)
 		if rep_len < 0 || def_len < 0 || rep_len + def_len > plen {
@@ -1705,7 +1752,6 @@ fn decode_pq_data_page(data []u8, footer_start int, poff int, ls PqSchemaElem, d
 	} else {
 		page_raw := decompress_pq_page(data[payload_start..payload_start + plen], int(phdr.uncompressed_page_size),
 			meta.codec)!
-		n = int(phdr.num_values)
 		valid = []bool{len: n, init: true}
 		non_null_count = n
 		mut cursor := 0
