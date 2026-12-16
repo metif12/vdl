@@ -26,6 +26,7 @@ const pq_type_int96 = i32(3)
 const pq_type_float = i32(4)
 const pq_type_double = i32(5)
 const pq_type_byte_array = i32(6)
+const pq_type_fixed_len_byte_array = i32(7)
 
 // Parquet RepetitionType identifiers.
 const pq_rep_required = i32(0)
@@ -71,6 +72,7 @@ struct PqSchemaElem {
 	name           string
 	has_type       bool
 	pq_type        i32
+	type_length    i32
 	has_rep        bool
 	rep_type       i32
 	num_children   i32
@@ -306,14 +308,15 @@ fn series_dtype_to_pq(dtype series.DType) i32 {
 }
 
 // pq_schema_to_dtype maps Parquet physical types to Series dtypes. INT32
-// widens to i64, FLOAT widens to f64 (both lossless), and INT96 is returned as
-// i64 nanoseconds since the Unix epoch (see decode_plain_i64_phys).
+// widens to i64, FLOAT widens to f64 (both lossless), INT96 is returned as
+// i64 nanoseconds since the Unix epoch (see decode_plain_i64_phys), and
+// FIXED_LEN_BYTE_ARRAY is returned as its raw bytes in a string column.
 fn pq_schema_to_dtype(elem PqSchemaElem) !series.DType {
 	return match elem.pq_type {
 		pq_type_boolean { series.DType.bool }
 		pq_type_int32, pq_type_int64, pq_type_int96 { series.DType.i64 }
 		pq_type_float, pq_type_double { series.DType.f64 }
-		pq_type_byte_array { series.DType.string }
+		pq_type_byte_array, pq_type_fixed_len_byte_array { series.DType.string }
 		else {
 			error('io.from_parquet: unsupported Parquet physical type ${elem.pq_type} on `${elem.name}`')
 		}
@@ -1191,6 +1194,7 @@ fn read_pq_schema_elem(mut r ThriftCompactReader) !PqSchemaElem {
 	mut name := ''
 	mut has_type := false
 	mut pq_type := i32(0)
+	mut type_length := i32(0)
 	mut has_rep := false
 	mut rep_type := pq_rep_required
 	mut num_children := i32(0)
@@ -1204,6 +1208,9 @@ fn read_pq_schema_elem(mut r ThriftCompactReader) !PqSchemaElem {
 			1 {
 				pq_type = r.read_zigzag_i32()!
 				has_type = true
+			}
+			2 {
+				type_length = r.read_zigzag_i32()!
 			}
 			3 {
 				rep_type = r.read_zigzag_i32()!
@@ -1228,6 +1235,7 @@ fn read_pq_schema_elem(mut r ThriftCompactReader) !PqSchemaElem {
 		name:           name
 		has_type:       has_type
 		pq_type:        pq_type
+		type_length:    type_length
 		has_rep:        has_rep
 		rep_type:       rep_type
 		num_children:   num_children
@@ -1501,7 +1509,9 @@ fn decode_pq_dictionary_page(data []u8, footer_start int, doff int, ls PqSchemaE
 		match dtype {
 			.f64 { dict.f64_vals = decode_plain_f64_phys(dict_raw, dcnt, ls.pq_type)! }
 			.i64 { dict.i64_vals = decode_plain_i64_phys(dict_raw, dcnt, ls.pq_type)! }
-			.string { dict.str_vals = decode_plain_strings(dict_raw, dcnt)! }
+			.string {
+				dict.str_vals = decode_plain_string_phys(dict_raw, dcnt, ls.pq_type, ls.type_length)!
+			}
 			.bool { return error('io.from_parquet: dictionary page not supported for bool') }
 		}
 	}
@@ -1731,7 +1741,8 @@ fn decode_pq_data_page(data []u8, footer_start int, poff int, ls PqSchemaElem, d
 		&& !(phdr.encoding == pq_enc_delta_binary_packed && dtype == .i64)
 		&& !((phdr.encoding == pq_enc_delta_length_byte_array
 			|| phdr.encoding == pq_enc_delta_byte_array) && dtype == .string)
-		&& !(phdr.encoding == pq_enc_byte_stream_split && (dtype == .i64 || dtype == .f64)) {
+		&& !(phdr.encoding == pq_enc_byte_stream_split && (dtype == .i64 || dtype == .f64
+			|| (dtype == .string && ls.pq_type == pq_type_fixed_len_byte_array))) {
 		return error('io.from_parquet: unsupported Parquet value encoding id=${phdr.encoding}')
 	}
 	use_dict := phdr.encoding == pq_enc_rle_dictionary || phdr.encoding == 2
@@ -1844,7 +1855,18 @@ fn decode_pq_data_page(data []u8, footer_start int, poff int, ls PqSchemaElem, d
 		}
 		.string {
 			mut out := []string{len: n}
-			if phdr.encoding == pq_enc_delta_length_byte_array
+			if phdr.encoding == pq_enc_byte_stream_split {
+				dense_bytes := decode_byte_stream_split(val_bytes, non_null_count, ls.type_length)!
+				dense := decode_plain_string_phys(dense_bytes, non_null_count, ls.pq_type,
+					ls.type_length)!
+				mut k := 0
+				for i in 0 .. n {
+					if valid[i] {
+						out[i] = dense[k]
+						k++
+					}
+				}
+			} else if phdr.encoding == pq_enc_delta_length_byte_array
 				|| phdr.encoding == pq_enc_delta_byte_array {
 				dense := if phdr.encoding == pq_enc_delta_length_byte_array {
 					decode_delta_length_byte_array(val_bytes, non_null_count)!
@@ -1871,7 +1893,7 @@ fn decode_pq_data_page(data []u8, footer_start int, poff int, ls PqSchemaElem, d
 					}
 				}
 			} else {
-				dense := decode_plain_strings(val_bytes, non_null_count)!
+				dense := decode_plain_string_phys(val_bytes, non_null_count, ls.pq_type, ls.type_length)!
 				mut k := 0
 				for i in 0 .. n {
 					if valid[i] {
@@ -2036,4 +2058,23 @@ fn decode_plain_strings(raw []u8, count int) ![]string {
 		pos += slen
 	}
 	return out
+}
+
+// decode_plain_string_phys decodes PLAIN BYTE_ARRAY values, or
+// FIXED_LEN_BYTE_ARRAY values as fixed `type_length` raw byte strings.
+fn decode_plain_string_phys(raw []u8, count int, pq_type i32, type_length int) ![]string {
+	if pq_type == pq_type_fixed_len_byte_array {
+		if type_length <= 0 {
+			return error('io.from_parquet: invalid FIXED_LEN_BYTE_ARRAY type_length ${type_length}')
+		}
+		if raw.len < count * type_length {
+			return error('io.from_parquet: truncated PLAIN FIXED_LEN_BYTE_ARRAY payload (${raw.len} < ${count * type_length})')
+		}
+		mut out := []string{cap: count}
+		for i in 0 .. count {
+			out << raw[i * type_length..(i + 1) * type_length].bytestr()
+		}
+		return out
+	}
+	return decode_plain_strings(raw, count)
 }

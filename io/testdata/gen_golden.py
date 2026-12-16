@@ -23,7 +23,8 @@ DELTA_BINARY_PACKED across several blocks and one null), and
 golden_delta_byte_array.parquet (the same string column written with
 DELTA_BYTE_ARRAY and DELTA_LENGTH_BYTE_ARRAY), golden_int96_timestamp.parquet
 (deprecated INT96 timestamps, read back as i64 nanoseconds), and
-golden_byte_stream_split.parquet (BYTE_STREAM_SPLIT over f64/f32/i64/i32).
+golden_byte_stream_split.parquet (BYTE_STREAM_SPLIT over f64/f32/i64/i32),
+and golden_flba{,_dict}.parquet (FIXED_LEN_BYTE_ARRAY, plain and dictionary).
 
 The V tests in ../io_test.v assert vdl reads these byte-exactly. The
 reverse direction (vdl writes, PyArrow reads) was verified manually with
@@ -225,6 +226,21 @@ def main():
         },
         write_statistics=False,
     )
+    # FIXED_LEN_BYTE_ARRAY, plain and dictionary encoded. vdl exposes the raw
+    # bytes in a string column.
+    flba = pa.table(
+        {
+            "fixed": pa.array([b"abcd", b"wxyz", None, b"\x00\x01\x02\x03"], pa.binary(4)),
+        }
+    )
+    pq.write_table(
+        flba,
+        os.path.join(OUT, "golden_flba.parquet"),
+        compression=None,
+        use_dictionary=False,
+        write_statistics=False,
+    )
+    pq.write_table(flba, os.path.join(OUT, "golden_flba_dict.parquet"))
     print("regenerated goldens in", OUT)
 
 

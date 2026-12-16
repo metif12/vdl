@@ -559,3 +559,19 @@ fn test_int96_rejects_truncated_payload() {
 		assert false, 'a truncated INT96 payload must be rejected'
 	}
 }
+
+fn test_parquet_reads_fixed_len_byte_array() {
+	// FIXED_LEN_BYTE_ARRAY is exposed as its raw bytes in a string column,
+	// plain and dictionary encoded.
+	for raw in [$embed_file('testdata/golden_flba.parquet'),
+		$embed_file('testdata/golden_flba_dict.parquet')] {
+		df := from_parquet(raw.to_bytes())!
+		assert df.height() == 4
+		col := df.column('fixed')!
+		assert col.dtype == .string
+		assert col.get_string(0)! == 'abcd'
+		assert col.get_string(1)! == 'wxyz'
+		assert col.is_null(2)
+		assert col.get_string(3)!.bytes() == [u8(0), 1, 2, 3]
+	}
+}

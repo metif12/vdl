@@ -89,7 +89,8 @@ fn main() {
 (`docs/PARQUET_SUBSET.md`):
 - `PAR1` leading and trailing magic + Apache Thrift `TCompactProtocol` metadata
 - Flat `REQUIRED` and `OPTIONAL` columns (`BOOLEAN`, `INT32`, `INT64`, `INT96`, `FLOAT`,
-  `DOUBLE`, `BYTE_ARRAY`/`UTF8`); INT96 timestamps become i64 nanoseconds since epoch
+  `DOUBLE`, `BYTE_ARRAY`/`UTF8`, `FIXED_LEN_BYTE_ARRAY`); INT96 timestamps become i64
+  nanoseconds since epoch
 - Data Page V1 and V2, `PLAIN` / `RLE_DICTIONARY` values, RLE-encoded booleans, and
   `DELTA_BINARY_PACKED` / `DELTA_LENGTH_BYTE_ARRAY` / `DELTA_BYTE_ARRAY` /
   `BYTE_STREAM_SPLIT`
