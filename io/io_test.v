@@ -488,3 +488,74 @@ fn test_lz4_codec_dispatch_prefers_raw_for_bare_blocks() {
 	got := lz4_decompress_compat(block, payload.len)!
 	assert got.bytestr() == payload.bytestr()
 }
+
+fn test_lz4_block_rejects_bad_streams() {
+	// Zero literals, then a match offset pointing before the output start.
+	if _ := lz4_block_decode([u8(0x00), 0x01, 0x00], 8) {
+		assert false, 'a match offset past the produced bytes must be rejected'
+	}
+	// Literal length extension byte missing.
+	if _ := lz4_block_decode([u8(0xf0), 0x10], 64) {
+		assert false, 'a truncated literal length must be rejected'
+	}
+	// Decoded output larger than the caller's limit.
+	if _ := lz4_block_decode(lz4_literals('too long'.bytes()), 3) {
+		assert false, 'output beyond the limit must be rejected'
+	}
+}
+
+fn test_delta_binary_packed_rejects_malformed_streams() {
+	// total value count (2) does not match the requested count (3).
+	mut r1 := PqByteReader{
+		data: [u8(0x80), 0x01, 0x04, 0x02, 0x00]
+	}
+	if _ := decode_delta_binary_packed(mut r1, 3) {
+		assert false, 'a mismatched value count must be rejected'
+	}
+	// Block size 127 is not a multiple of the 4 miniblocks.
+	mut r2 := PqByteReader{
+		data: [u8(0x7f), 0x04, 0x01, 0x00]
+	}
+	if _ := decode_delta_binary_packed(mut r2, 1) {
+		assert false, 'an invalid block layout must be rejected'
+	}
+	// Valid header but the block is missing.
+	mut r3 := PqByteReader{
+		data: [u8(0x80), 0x01, 0x04, 0x02, 0x00]
+	}
+	if _ := decode_delta_binary_packed(mut r3, 2) {
+		assert false, 'a truncated block must be rejected'
+	}
+	// Bit width above 64 in a needed miniblock.
+	mut r4 := PqByteReader{
+		data: [u8(0x80), 0x01, 0x04, 0x02, 0x00, 0x00, 0x41, 0x00, 0x00, 0x00]
+	}
+	if _ := decode_delta_binary_packed(mut r4, 2) {
+		assert false, 'a bit width above 64 must be rejected'
+	}
+}
+
+fn test_rle_boolean_rejects_short_payloads() {
+	// Missing the 4-byte encoded length.
+	if _ := decode_rle_booleans([u8(1)], 4) {
+		assert false, 'a missing RLE length must be rejected'
+	}
+	// Declared length exceeds the payload.
+	if _ := decode_rle_booleans([u8(8), 0, 0, 0], 4) {
+		assert false, 'an RLE length past the payload must be rejected'
+	}
+}
+
+fn test_byte_stream_split_rejects_truncated_payload() {
+	// count * nbytes = 16 but only 3 bytes are present.
+	if _ := decode_byte_stream_split([u8(1), 2, 3], 2, 8) {
+		assert false, 'a truncated byte-stream-split payload must be rejected'
+	}
+}
+
+fn test_int96_rejects_truncated_payload() {
+	// One INT96 value needs 12 bytes.
+	if _ := decode_plain_i64_phys([u8(0), 1, 2], 1, pq_type_int96) {
+		assert false, 'a truncated INT96 payload must be rejected'
+	}
+}
