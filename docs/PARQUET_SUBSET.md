@@ -39,3 +39,18 @@ partial or mis-decoded).
   string for BYTE_ARRAY). Other logical types (timestamps, UUID, ...) are
   likewise returned as their physical values without conversion; `INT96` is
   the exception, converted to nanoseconds as described above.
+
+## Known Limits
+
+- There is no configurable row or byte cap for Parquet input (unlike the CSV
+  `max_rows`/`max_bytes`). Page value counts are validated against the chunk
+  metadata and rejected when negative or inconsistent, but a crafted footer
+  can still declare a large chunk and request a large allocation.
+- `SNAPPY` and `ZSTD` pages are decompressed with `vlib` and only then checked
+  against the declared page size; `GZIP` and both `LZ4` paths abort at the
+  declared size.
+- LZ4 frame header/block/content checksums are skipped (they validate
+  integrity, not the decoded bytes), and the legacy `LZ4` framing is
+  auto-detected from the leading bytes, since it is not recorded in the file.
+- `DELTA_BINARY_PACKED` accepts block sizes up to 1 MiB (real writers use
+  128..4096) as a denial-of-service bound.
